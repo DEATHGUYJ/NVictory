@@ -1521,6 +1521,24 @@ impl Host {
 
 /// DXGI may return hardware for `EnumWarpAdapter` (notably under Proton).
 /// Reject it before creating a device in diagnostics' software-only mode.
+/// Whether `device` runs on a software adapter (DXGI's software flag): WARP,
+/// or the Basic Render Driver on a PC with no GPU, as CI's runners are. Tests
+/// of what a card does skip there.
+#[cfg(test)]
+pub(crate) fn software_adapter(device: &ID3D12Device) -> bool {
+    // SAFETY: plain DXGI queries about the device's own adapter.
+    unsafe {
+        let luid = device.GetAdapterLuid();
+        let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)) else {
+            return false;
+        };
+        factory
+            .EnumAdapterByLuid::<IDXGIAdapter1>(luid)
+            .and_then(|a| a.GetDesc1())
+            .is_ok_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0)
+    }
+}
+
 pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
     // SAFETY: plain DXGI adapter queries.
     unsafe {

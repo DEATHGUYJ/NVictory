@@ -1550,24 +1550,6 @@ mod tests {
         return float4(p * 2.0 - 1.0, 0.5, 1.0);
     }";
 
-    /// Whether `device` runs on a software adapter (DXGI's software flag).
-    fn software_adapter(device: &ID3D12Device) -> bool {
-        use windows::Win32::Graphics::Dxgi::{
-            CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
-        };
-        // SAFETY: plain DXGI queries about the device's own adapter.
-        unsafe {
-            let luid = device.GetAdapterLuid();
-            let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)) else {
-                return false;
-            };
-            factory
-                .EnumAdapterByLuid::<IDXGIAdapter1>(luid)
-                .and_then(|a| a.GetDesc1())
-                .is_ok_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0)
-        }
-    }
-
     /// A graphics pipeline with `DepthBoundsTestEnable` loads back from the
     /// pipeline library and culls or passes fragments according to
     /// `OMSetDepthBounds` (including across a command-list cut).
@@ -1584,7 +1566,7 @@ mod tests {
         // GPU, as CI's runners are) reports depth bounds but lets the draw it
         // should cull through. The test is about what a card does; an RTX 3080
         // runs it and passes.
-        if software_adapter(&host.device) {
+        if crate::host::software_adapter(&host.device) {
             eprintln!("software adapter: its depth bounds are not applied; skipped");
             return;
         }

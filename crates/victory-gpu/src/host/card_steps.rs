@@ -2844,9 +2844,15 @@ void main() {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         const ENV_MODE: &str = "VICTORY_SCRATCH_E2E_CHILD";
         let Ok(mode) = std::env::var(ENV_MODE) else {
-            let Some(_) = host() else {
+            let Some(h) = host() else {
                 return;
             };
+            // A benchmark of the card: on a software adapter (CI's runners)
+            // its fill counts follow the timing, and passed or failed run to run.
+            if crate::host::software_adapter(&h.device) {
+                eprintln!("software adapter: the card benchmark is skipped");
+                return;
+            }
             let exe = std::env::current_exe().unwrap();
             for (mode, shared) in [("upload", "0"), ("shared", "1")] {
                 let out = std::process::Command::new(&exe)
