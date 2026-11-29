@@ -2884,6 +2884,9 @@ mod tests {
         let context = std::ptr::from_ref(own).cast_mut().cast();
         assert_eq!(XTaskQueueSubmitDelayedCallback(q, WORK, 0, context, Some(terminates)), S_OK);
         done_rx.recv_timeout(LONG).expect("the termination never completed");
+        // `done` is sent from the termination callback, before the waiting
+        // callback gets to say it returned: wait for that too.
+        assert!(until(|| lock(&own.events).len() == 2), "the waiting callback never returned");
         assert_eq!(*lock(&own.events), ["terminated", "returned"]);
         XTaskQueueCloseHandle(q);
     }
