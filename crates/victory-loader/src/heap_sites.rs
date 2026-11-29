@@ -2747,7 +2747,7 @@ mod stub_tests {
         let mut missing = 0;
         for site in sites()
             .into_iter()
-            .filter(|s| !generated(s) || frame_users::TESTED.contains(&s.window))
+            .filter(|s| !generated(s) || frame_users::tested(s.window))
             .chain(pools)
         {
             let Some(window) = windows.get(&site.window) else {
