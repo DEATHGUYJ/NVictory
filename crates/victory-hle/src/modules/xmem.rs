@@ -270,6 +270,310 @@ fn watcher() {
     });
 }
 
+/// Whether a reservation limited to an address window is placed by us
+/// ([`place_in_window`]) rather than by the kernel's search
+/// (`VICTORY_XMEM_PLACE=0`: the kernel's, as before).
+fn place_ourselves() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_XMEM_PLACE").is_none_or(|v| v != "0"))
+}
+
+/// What [`place_in_window`] found.
+enum Placed {
+    At(*mut c_void),
+    /// The whole window was walked: no free range of that size.
+    NoRoom,
+    /// The walk could not finish (a query failed, or it ran too long).
+    Unknown,
+}
+
+/// Reservations placed by [`place_in_window`], and the address-map queries
+/// they took, for the first ones told.
+static PLACED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// `allocate(at)` at the lowest address of `[lowest, highest]` on `align`
+/// (at least the host's 64 KiB granularity) where `size` bytes are free, as
+/// the kernel's own bottom-up search would place it, found by walking the
+/// address map with `VirtualQueryEx`. With an address given, the kernel
+/// looks for nothing: on the RTX 3080 PC of [`InFlight`], with and without
+/// Hyper-V, its search for the title's 43rd such call (a placeholder of
+/// 2,531,196,928 bytes, flags 0x23, in [4 GiB, 2^37)) never came back, while
+/// the title's reservations so far left tens of GiB of that window free.
+/// A range taken between the query and the call is passed over.
+fn place_in_window(
+    size: usize,
+    (lowest, highest): (usize, usize),
+    align: usize,
+    mut allocate: impl FnMut(*mut c_void) -> *mut c_void,
+) -> Placed {
+    use windows_sys::Win32::System::Memory::MEM_FREE;
+    const GRANULE: usize = 64 << 10;
+    /// Past this many queries the walk gives up (the kernel searches then).
+    const MOST_QUERIES: u64 = 4_000_000;
+    let align = align.max(GRANULE);
+    let Some(bytes) = size.checked_next_multiple_of(HOST_PAGE).filter(|&b| b > 0) else {
+        return Placed::Unknown;
+    };
+    let Some(mut at) = lowest.checked_next_multiple_of(align) else {
+        return Placed::Unknown;
+    };
+    let mut queries = 0u64;
+    loop {
+        let Some(last) = at.checked_add(bytes - 1) else { return Placed::NoRoom };
+        if last > highest {
+            return Placed::NoRoom;
+        }
+        if queries >= MOST_QUERIES {
+            return Placed::Unknown;
+        }
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a query of our own process into a local of the size given.
+        let got = unsafe {
+            VirtualQueryEx(GetCurrentProcess(), at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>())
+        };
+        queries += 1;
+        if got == 0 {
+            return Placed::Unknown;
+        }
+        let base = info.BaseAddress as usize;
+        let Some(end) = base.checked_add(info.RegionSize) else { return Placed::Unknown };
+        if info.State == MEM_FREE {
+            let Some(start) = at.max(base).checked_next_multiple_of(align) else { return Placed::Unknown };
+            if start.checked_add(bytes - 1).is_some_and(|last| last < end && last <= highest) {
+                let placed = allocate(start as *mut c_void);
+                if !placed.is_null() {
+                    let n = PLACED[0].fetch_add(1, Ordering::Relaxed) + 1;
+                    PLACED[1].fetch_add(queries, Ordering::Relaxed);
+                    if n <= 8 || n.is_power_of_two() {
+                        tracing::info!(
+                            at = format_args!("{placed:p}"),
+                            size,
+                            queries,
+                            placed = n,
+                            queries_in_all = PLACED[1].load(Ordering::Relaxed),
+                            "a reservation limited to an address window placed by walking the address map (VICTORY_XMEM_PLACE=0: by the kernel's search)"
+                        );
+                    }
+                    return Placed::At(placed);
+                }
+                // Taken since the query: the next place on.
+                at = start + align;
+                continue;
+            }
+        }
+        let Some(next) = end.max(at + 1).checked_next_multiple_of(align) else { return Placed::NoRoom };
+        at = next;
+    }
+}
+
+/// What holds `[lowest, highest]`, told when a reservation of `size` found
+/// no room there ([`Placed::NoRoom`]): on the RTX 3080 PC of [`InFlight`]
+/// the title's 2,531,196,928-byte placeholder (flags 0x23) found none, ten
+/// seconds in, with the title's own reservations below 57 GiB and the rest
+/// of the 128 GiB window held by something this log did not name. The
+/// window is walked once more: runs of memory in use side by side, with
+/// their allocations and bytes by type, the largest runs and the largest
+/// gaps, and the totals.
+fn tell_window_map((lowest, highest): (usize, usize), size: usize) {
+    use windows_sys::Win32::System::Memory::{MEM_FREE, MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE};
+    /// A run of memory in use with nothing free inside it.
+    #[derive(Default, Clone, Copy)]
+    struct Run {
+        start: usize,
+        len: usize,
+        allocations: usize,
+        private: usize,
+        mapped: usize,
+        image: usize,
+        committed: usize,
+    }
+    let mut runs: Vec<Run> = Vec::new();
+    let mut gaps: Vec<(usize, usize)> = Vec::new();
+    let mut run: Option<Run> = None;
+    let mut last_base = usize::MAX;
+    let mut at = lowest;
+    let mut queries = 0u64;
+    while at <= highest && queries < 8_000_000 {
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a query of our own process into a local of the size given.
+        let got = unsafe {
+            VirtualQueryEx(GetCurrentProcess(), at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>())
+        };
+        queries += 1;
+        if got == 0 {
+            break;
+        }
+        let base = info.BaseAddress as usize;
+        let end = base.saturating_add(info.RegionSize).min(highest.saturating_add(1));
+        let from = base.max(lowest);
+        let len = end.saturating_sub(from);
+        if info.State == MEM_FREE {
+            if let Some(done) = run.take() {
+                runs.push(done);
+            }
+            gaps.push((from, len));
+        } else {
+            let r = run.get_or_insert(Run { start: from, ..Run::default() });
+            r.len += len;
+            if info.AllocationBase as usize != last_base {
+                r.allocations += 1;
+                last_base = info.AllocationBase as usize;
+            }
+            match info.Type {
+                MEM_PRIVATE => r.private += len,
+                MEM_MAPPED => r.mapped += len,
+                MEM_IMAGE => r.image += len,
+                _ => {}
+            }
+            if info.State == MEM_COMMIT {
+                r.committed += len;
+            }
+        }
+        if end <= at {
+            break;
+        }
+        at = end;
+    }
+    if let Some(done) = run.take() {
+        runs.push(done);
+    }
+    const GIB: f64 = (1u64 << 30) as f64;
+    let sum = |f: fn(&Run) -> usize| runs.iter().map(f).sum::<usize>();
+    let free: usize = gaps.iter().map(|g| g.1).sum();
+    gaps.sort_unstable_by_key(|g| std::cmp::Reverse(g.1));
+    tracing::warn!(
+        size,
+        lowest = format_args!("{lowest:#x}"),
+        highest = format_args!("{highest:#x}"),
+        free_gib = format_args!("{:.2}", free as f64 / GIB),
+        largest_gap_mib = gaps.first().map_or(0, |g| g.1 >> 20),
+        gaps = gaps.len(),
+        runs = runs.len(),
+        allocations = sum(|r| r.allocations),
+        private_gib = format_args!("{:.2}", sum(|r| r.private) as f64 / GIB),
+        mapped_gib = format_args!("{:.2}", sum(|r| r.mapped) as f64 / GIB),
+        image_gib = format_args!("{:.2}", sum(|r| r.image) as f64 / GIB),
+        committed_gib = format_args!("{:.2}", sum(|r| r.committed) as f64 / GIB),
+        queries,
+        "no room in the window for a reservation: what holds the window"
+    );
+    for (start, len) in gaps.iter().take(10) {
+        tracing::warn!(at = format_args!("{start:#x}"), mib = len >> 20, kib = len >> 10, "the window's map: a free gap (largest first)");
+    }
+    let mut largest = runs.clone();
+    largest.sort_unstable_by_key(|r| std::cmp::Reverse(r.len));
+    for r in largest.iter().take(30) {
+        tracing::warn!(
+            at = format_args!("{:#x}", r.start),
+            mib = r.len >> 20,
+            allocations = r.allocations,
+            private_mib = r.private >> 20,
+            mapped_mib = r.mapped >> 20,
+            image_mib = r.image >> 20,
+            committed_mib = r.committed >> 20,
+            "the window's map: memory in use side by side (largest first)"
+        );
+    }
+    // The allocations of the largest runs with few of them, one by one: who
+    // asked for them shows in their base and size.
+    for r in largest.iter().filter(|r| r.allocations <= 64).take(4) {
+        let mut at = r.start;
+        let end = r.start + r.len;
+        // Allocation base, bytes, bytes by type: private, mapped; committed;
+        // the allocation's protection.
+        let mut current: Option<(usize, usize, usize, usize, usize, u32)> = None;
+        let mut told = 0;
+        let tell = |a: (usize, usize, usize, usize, usize, u32)| {
+            tracing::warn!(
+                run = format_args!("{:#x}", r.start),
+                base = format_args!("{:#x}", a.0),
+                mib = a.1 >> 20,
+                bytes = a.1,
+                private_mib = a.2 >> 20,
+                mapped_mib = a.3 >> 20,
+                committed_mib = a.4 >> 20,
+                protect = format_args!("{:#x}", a.5),
+                "the window's map: an allocation of a large run"
+            );
+        };
+        while at < end && told < 64 {
+            // SAFETY: plain data filled in by the query.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: a query of our own process into a local of the size given.
+            let got = unsafe {
+                VirtualQueryEx(GetCurrentProcess(), at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>())
+            };
+            if got == 0 {
+                break;
+            }
+            let base = info.AllocationBase as usize;
+            let next = (info.BaseAddress as usize).saturating_add(info.RegionSize).min(end);
+            let len = next.saturating_sub(at);
+            if current.is_some_and(|c| c.0 != base) {
+                tell(current.take().unwrap_or_default());
+                told += 1;
+            }
+            let c = current.get_or_insert((base, 0, 0, 0, 0, info.AllocationProtect));
+            c.1 += len;
+            match info.Type {
+                MEM_PRIVATE => c.2 += len,
+                MEM_MAPPED => c.3 += len,
+                _ => {}
+            }
+            if info.State == MEM_COMMIT {
+                c.4 += len;
+            }
+            if next <= at {
+                break;
+            }
+            at = next;
+        }
+        if let Some(c) = current {
+            tell(c);
+        }
+    }
+}
+
+/// [`place_in_window`] when [`place_ourselves`], else (or when the walk
+/// could not finish) `search`, the kernel's own placement. With no room,
+/// null and `ERROR_NOT_ENOUGH_MEMORY`, as a refused call leaves.
+fn reserve_in_window(
+    size: usize,
+    window: (usize, usize),
+    align: usize,
+    mut allocate_at: impl FnMut(*mut c_void) -> *mut c_void,
+    search: impl FnOnce() -> *mut c_void,
+) -> *mut c_void {
+    use windows_sys::Win32::Foundation::{ERROR_NOT_ENOUGH_MEMORY, SetLastError};
+    if !place_ourselves() {
+        return search();
+    }
+    let mut placed = place_in_window(size, window, align, &mut allocate_at);
+    // No room: the upload pool's address space gives way, 512 MiB at a time
+    // ([`victory_gpu::give_back_upload_space`]), until it fits or none is left.
+    while matches!(placed, Placed::NoRoom) && victory_gpu::give_back_upload_space(512 << 20) > 0 {
+        placed = place_in_window(size, window, align, &mut allocate_at);
+        if let Placed::At(at) = placed {
+            tracing::info!(size, at = format_args!("{at:p}"), "a title reservation placed in the address space the upload pool gave back");
+        }
+    }
+    match placed {
+        Placed::At(at) => at,
+        Placed::NoRoom => {
+            static TOLD: AtomicU64 = AtomicU64::new(0);
+            if TOLD.fetch_add(1, Ordering::Relaxed) < 2 {
+                tell_window_map(window, size);
+            }
+            // SAFETY: plain call.
+            unsafe { SetLastError(ERROR_NOT_ENOUGH_MEMORY) };
+            std::ptr::null_mut()
+        }
+        Placed::Unknown => search(),
+    }
+}
+
 /// `call`, a `VirtualAlloc2` limited to `[lowest, highest]`, noted for
 /// [`watcher`] while it runs, and told when it took 50 ms or more.
 #[allow(clippy::too_many_arguments)]
@@ -417,7 +721,17 @@ pub extern "system" fn XMemVirtualAlloc(
     };
     let mut at = if constrained {
         let align = requirements.Alignment;
-        timed_in_window(Site::VirtualAlloc, size, kind, flags, (lowest, highest), align, || allocate(kind))
+        timed_in_window(Site::VirtualAlloc, size, kind, flags, (lowest, highest), align, || {
+            reserve_in_window(
+                size,
+                (lowest, highest),
+                align,
+                // SAFETY: the title's arguments as above, at a free address
+                // of the window; no address requirements.
+                |at| unsafe { VirtualAlloc2(GetCurrentProcess(), at, size, kind, protect, std::ptr::null_mut(), 0) },
+                || allocate(kind),
+            )
+        })
     } else {
         allocate(kind)
     };
@@ -608,9 +922,16 @@ fn watched_reservation(layout: Layout) -> *mut c_void {
     let kind = MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH;
     let align = requirements.Alignment;
     timed_in_window(Site::LargeAlloc, size, kind, 0, (lowest, highest), align, || {
-        // SAFETY: the host chooses an address within `requirements`, which
-        // outlives the call via `parameter`.
-        unsafe { VirtualAlloc2(GetCurrentProcess(), std::ptr::null_mut(), size, kind, PAGE_READWRITE, &mut parameter, 1) }
+        reserve_in_window(
+            size,
+            (lowest, highest),
+            align,
+            // SAFETY: a fresh reservation at a free address of the window.
+            |at| unsafe { VirtualAlloc2(GetCurrentProcess(), at, size, kind, PAGE_READWRITE, std::ptr::null_mut(), 0) },
+            // SAFETY: the host chooses an address within `requirements`,
+            // which outlives the call via `parameter`.
+            || unsafe { VirtualAlloc2(GetCurrentProcess(), std::ptr::null_mut(), size, kind, PAGE_READWRITE, &mut parameter, 1) },
+        )
     })
 }
 
@@ -3940,6 +4261,78 @@ mod tests {
         let process = unsafe { GetCurrentProcess() };
         assert_eq!(XMemVirtualQuery(process, address, &mut info), 1);
         info
+    }
+
+    /// A window of 64 MiB of free address space, reserved and given back so
+    /// nothing else of ours is in it while a test runs.
+    fn free_window() -> usize {
+        const LEN: usize = 64 << 20;
+        // SAFETY: a fresh reservation, released at once.
+        unsafe {
+            let at = VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE, PAGE_NOACCESS);
+            assert!(!at.is_null());
+            assert_ne!(VirtualFree(at, 0, MEM_RELEASE), 0);
+            at as usize
+        }
+    }
+
+    fn reserve_at(at: *mut c_void, size: usize) -> *mut c_void {
+        // SAFETY: a reservation at a free address, or null.
+        unsafe { VirtualAlloc2(GetCurrentProcess(), at, size, MEM_RESERVE, PAGE_NOACCESS, std::ptr::null_mut(), 0) }
+    }
+
+    fn release(at: usize) {
+        // SAFETY: a reservation of this test's.
+        assert_ne!(unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) }, 0);
+    }
+
+    /// The lowest free range of the window that fits is taken, a range in use
+    /// is passed over, and a window too full says so rather than searching.
+    #[test]
+    fn reservations_go_to_the_lowest_free_range_of_their_window() {
+        const MIB: usize = 1 << 20;
+        let window = free_window();
+        let last = window + 64 * MIB - 1;
+        // The first 4 MiB of the window in use: the next 2 MiB start after.
+        let taken = reserve_at(window as *mut c_void, 4 * MIB);
+        assert_eq!(taken as usize, window);
+        let Placed::At(at) = place_in_window(2 * MIB, (window, last), 0, |at| reserve_at(at, 2 * MIB)) else {
+            panic!("no place found");
+        };
+        // Right after it, unless a test running beside this one took that.
+        assert!(at as usize >= window + 4 * MIB && at as usize + 2 * MIB - 1 <= last, "{at:p}");
+        // Aligned to 16 MiB, past what is in use.
+        let Placed::At(aligned) = place_in_window(MIB, (window, last), 16 * MIB, |at| reserve_at(at, MIB)) else {
+            panic!("no aligned place found");
+        };
+        assert_eq!(aligned as usize % (16 * MIB), 0);
+        assert!(aligned as usize >= window + 6 * MIB);
+        // More than the window holds: no room, and nothing was reserved.
+        let mut asked = 0;
+        assert!(matches!(
+            place_in_window(65 * MIB, (window, last), 0, |at| {
+                asked += 1;
+                reserve_at(at, 65 * MIB)
+            }),
+            Placed::NoRoom
+        ));
+        assert_eq!(asked, 0);
+        for at in [aligned as usize, at as usize, window] {
+            release(at);
+        }
+    }
+
+    /// XMemVirtualAlloc's placeholder of 64 KiB pages lands inside the
+    /// title's window when it is placed by walking the address map.
+    #[test]
+    fn a_placeholder_reservation_is_placed_inside_the_window() {
+        let size = 32 << 20;
+        let p = XMemVirtualAlloc(std::ptr::null_mut(), size, MEM_RESERVE | PAGES_64K, 0, PAGE_NOACCESS);
+        assert!(!p.is_null());
+        let (lowest, highest) = address_range(0);
+        assert!(p as usize >= lowest && p as usize + size - 1 <= highest, "{p:p}");
+        assert!(one_placeholder_there(p as usize, size));
+        release(p as usize);
     }
 
     #[test]

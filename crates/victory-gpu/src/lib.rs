@@ -182,6 +182,10 @@ pub use host::trim_spare_chunks;
 /// first thing, before the process's other allocations can fill [4 GiB, 2^37).
 #[cfg(windows)]
 pub use upload::reserve_space as reserve_upload_space;
+/// Gives pieces of that address space nothing was handed out of back to the
+/// title's own reservations (`upload::give_back_space`).
+#[cfg(windows)]
+pub use upload::give_back_space as give_back_upload_space;
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).

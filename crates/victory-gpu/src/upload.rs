@@ -232,6 +232,41 @@ fn from_pool(len: usize) -> Option<usize> {
     })
 }
 
+/// Gives back to the title at least `bytes` of the pool's address space
+/// (whole pieces nothing was handed out of, the lowest first, which border
+/// the window's free space below the pool) and says how much it gave. The
+/// title's own reservations in the window come first: on an RTX 3080 PC
+/// (2026-11-30) its 2,531,196,928-byte placeholder (flags 0x23, ten seconds
+/// in) found no room in [4 GiB, 2^37), whose largest gap was 1.94 GiB, and
+/// the 1.86 GiB one ended where the pool began; the title then crashed (and,
+/// left to the kernel's search, the call never came back). With the pool off
+/// (`VICTORY_UPLOAD_SPACE=0`) it ran.
+pub fn give_back_space(bytes: usize) -> usize {
+    use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut unused: Vec<usize> = pool.iter().filter(|p| p.1 == 0).map(|p| p.0).collect();
+    unused.sort_unstable();
+    let mut given = 0;
+    for at in unused {
+        if given >= bytes {
+            break;
+        }
+        // SAFETY: a reservation of the pool's own, nothing committed in it.
+        if unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) } != 0 {
+            pool.retain(|p| p.0 != at);
+            given += EARLY_PIECE;
+        }
+    }
+    if given > 0 {
+        tracing::info!(
+            mib = given >> 20,
+            pieces_left = pool.len(),
+            "address space of the pool for memory shaders read by address given back to the title's own reservations"
+        );
+    }
+    given
+}
+
 /// Fresh zeroed memory in [4 GiB, 2^37) (where the directory of memory by
 /// address reaches, `MEMORY_PAGES`), write-watched as the title's own
 /// pools are (copies then take only written pages). From [`EARLY`], then
