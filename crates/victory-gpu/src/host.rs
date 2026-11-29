@@ -1535,7 +1535,9 @@ pub(crate) fn software_adapter(device: &ID3D12Device) -> bool {
         factory
             .EnumAdapterByLuid::<IDXGIAdapter1>(luid)
             .and_then(|a| a.GetDesc1())
-            .is_ok_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0)
+            // Microsoft's own adapters (vendor 0x1414: WARP, the Basic Render
+            // Driver) count too, flagged or not.
+            .is_ok_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 || d.VendorId == 0x1414)
     }
 }
 

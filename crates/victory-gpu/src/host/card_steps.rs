@@ -2851,6 +2851,7 @@ void main() {
             // its fill counts follow the timing, and passed or failed run to run.
             if crate::host::software_adapter(&h.device) {
                 eprintln!("software adapter: the card benchmark is skipped");
+                println!("software adapter: the card benchmark is skipped");
                 return;
             }
             let exe = std::env::current_exe().unwrap();
