@@ -1121,6 +1121,7 @@ fn run_group64_on_hosts(shader: &HostShader, s0: u32, out_dwords: u32) -> Vec<(&
 /// divergent loop). Un-widened lowering must keep `wave == 64` and name `latch`; widened lowering
 /// must emit `wave == 32`, validate, and match the console on hardware and WARP.
 #[test]
+#[ignore = "needs an SM 6.6 GPU (and WARP): run with --ignored on the card"]
 fn one_console_wave_divergent_loop_lds_widens_for_one_and_two_block_loops() {
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let mut validator = validator::Validator::load(validator::Validator::default_path().as_deref()).ok();
@@ -1226,6 +1227,7 @@ fn one_console_wave_divergent_loop_lds_widens_for_one_and_two_block_loops() {
 /// forms. Un-widened lowering must refuse and name `latch`; widened lowering must validate and
 /// produce exact 64-lane results on hardware (including rounds 2..3 where only half 1 is active).
 #[test]
+#[ignore = "needs an SM 6.6 GPU (and WARP): run with --ignored on the card"]
 fn one_console_wave_divergent_loop_wave_ops_widen_for_one_and_two_block_loops() {
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let mut validator = validator::Validator::load(validator::Validator::default_path().as_deref()).ok();
@@ -1353,6 +1355,7 @@ fn one_console_wave_divergent_loop_wave_ops_widen_for_one_and_two_block_loops() 
 /// directly to `wave == 32` without widening, emits fence-only `dx.op.barrier` (`mode == 8`)
 /// inside the loop, validates, and produces exact reservations and totals on hardware and WARP.
 #[test]
+#[ignore = "needs an SM 6.6 GPU (and WARP): run with --ignored on the card"]
 fn cs_sort_ray_tiles_divergent_loop_atomics_stay_wave32_with_fence_only() {
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let mut validator = validator::Validator::load(validator::Validator::default_path().as_deref()).ok();
@@ -2620,6 +2623,8 @@ fn nv05d1_lane_read_program(
 }
 
 #[test]
+
+#[ignore = "needs an SM 6.6 GPU (and WARP): run with --ignored on the card"]
 fn nv05d1_native_readlane_gpu_reference() {
     for (wave64, threads, lane) in [
         (false, 32, 0),
