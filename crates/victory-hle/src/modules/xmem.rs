@@ -375,7 +375,7 @@ fn place_in_window(
 /// window is walked once more: runs of memory in use side by side, with
 /// their allocations and bytes by type, the largest runs and the largest
 /// gaps, and the totals.
-fn tell_window_map((lowest, highest): (usize, usize), size: usize) {
+fn tell_window_map((lowest, highest): (usize, usize), size: usize, why: &str) {
     use windows_sys::Win32::System::Memory::{MEM_FREE, MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE};
     /// A run of memory in use with nothing free inside it.
     #[derive(Default, Clone, Copy)]
@@ -457,7 +457,7 @@ fn tell_window_map((lowest, highest): (usize, usize), size: usize) {
         image_gib = format_args!("{:.2}", sum(|r| r.image) as f64 / GIB),
         committed_gib = format_args!("{:.2}", sum(|r| r.committed) as f64 / GIB),
         queries,
-        "no room in the window for a reservation: what holds the window"
+        why, "what holds the window"
     );
     for (start, len) in gaps.iter().take(10) {
         tracing::warn!(at = format_args!("{start:#x}"), mib = len >> 20, kib = len >> 10, "the window's map: a free gap (largest first)");
@@ -550,6 +550,10 @@ fn reserve_in_window(
     if !place_ourselves() {
         return search();
     }
+    // What holds the window before the title's first reservation there is
+    // not the title's.
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| tell_window_map(window, size, "the title's first reservation in the window, before it"));
     let mut placed = place_in_window(size, window, align, &mut allocate_at);
     // No room: the upload pool's address space gives way, 512 MiB at a time
     // ([`victory_gpu::give_back_upload_space`]), until it fits or none is left.
@@ -564,7 +568,7 @@ fn reserve_in_window(
         Placed::NoRoom => {
             static TOLD: AtomicU64 = AtomicU64::new(0);
             if TOLD.fetch_add(1, Ordering::Relaxed) < 2 {
-                tell_window_map(window, size);
+                tell_window_map(window, size, "no room for a reservation");
             }
             // SAFETY: plain call.
             unsafe { SetLastError(ERROR_NOT_ENOUGH_MEMORY) };
@@ -761,6 +765,19 @@ pub extern "system" fn XMemVirtualAlloc(
                 "XMemVirtualAlloc without write watching (the title's own address, or a placeholder)"
             );
         }
+    }
+    if size >= 1 << 30 {
+        // The title's largest reservations, all of them: who holds the
+        // window of [`address_range`] (`tell_window_map`).
+        tracing::info!(
+            size,
+            asked_at = format_args!("{:#x}", base as usize),
+            at = format_args!("{:#x}", at as usize),
+            kind = format_args!("{kind:#x}"),
+            flags = format_args!("{flags:#x}"),
+            protect = format_args!("{asked:#x}"),
+            "XMemVirtualAlloc of 1 GiB or more"
+        );
     }
     if at.is_null() {
         let error = std::io::Error::last_os_error();
