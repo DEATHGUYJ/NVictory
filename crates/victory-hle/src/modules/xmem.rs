@@ -165,6 +165,172 @@ fn address_range(flags: u64) -> (usize, usize) {
     (1 << 32, (1 << bits.min(TITLE_TOP_BITS as u64)) - 1)
 }
 
+/// Where a constrained `VirtualAlloc2` is called from ([`timed_in_window`]).
+#[derive(Clone, Copy)]
+enum Site {
+    VirtualAlloc = 0,
+    LargeAlloc = 1,
+}
+const SITES: [&str; 2] = ["XMemVirtualAlloc", "XMemAlloc (large, watched)"];
+
+/// One constrained `VirtualAlloc2` call under way: what it asked for, so a
+/// call that never returns can still be told ([`watcher`]). On an RTX 3080
+/// PC (Windows 26H2 build 26300, Hyper-V's virtualization-based security
+/// on, 2026-11-30) one such call sat in the kernel's search for a free range
+/// (`MiFindEmptyAddressRange`, `RtlFindClearBitsEx`) for over ten minutes,
+/// ten seconds into the game: a black window, and a process the system
+/// could neither end nor dump. Its window was [`address_range`]'s.
+struct InFlight {
+    /// Microseconds since [`START`] plus one; zero: the slot is free.
+    started_us: AtomicU64,
+    site: AtomicUsize,
+    size: AtomicUsize,
+    kind: AtomicU64,
+    flags: AtomicU64,
+    lowest: AtomicUsize,
+    highest: AtomicUsize,
+    align: AtomicUsize,
+    /// The milliseconds the watcher last told this call at.
+    told_ms: AtomicU64,
+}
+
+impl InFlight {
+    const fn new() -> Self {
+        Self {
+            started_us: AtomicU64::new(0),
+            site: AtomicUsize::new(0),
+            size: AtomicUsize::new(0),
+            kind: AtomicU64::new(0),
+            flags: AtomicU64::new(0),
+            lowest: AtomicUsize::new(0),
+            highest: AtomicUsize::new(0),
+            align: AtomicUsize::new(0),
+            told_ms: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Calls under way at once beyond this are timed but not watched.
+static IN_FLIGHT: [InFlight; 16] = [const { InFlight::new() }; 16];
+static START: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
+/// Calls, microseconds in all, the longest.
+static WINDOW_CALLS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn now_us() -> u64 {
+    START.elapsed().as_micros() as u64 + 1
+}
+
+/// After how long a call still in the kernel is told
+/// (`VICTORY_XMEM_WATCH_MS`, default 2000; 0: not timed at all).
+fn watch_ms() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_XMEM_WATCH_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2000)
+    })
+}
+
+/// A thread of its own that tells, every ten seconds, of each call that has
+/// been in the kernel past [`watch_ms`].
+fn watcher() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let spawned = std::thread::Builder::new().name("victory-xmem-watch".into()).spawn(|| {
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                let now = now_us();
+                for slot in &IN_FLIGHT {
+                    let started = slot.started_us.load(Ordering::Acquire);
+                    if started == 0 {
+                        continue;
+                    }
+                    let ms = now.saturating_sub(started) / 1000;
+                    let told = slot.told_ms.load(Ordering::Relaxed);
+                    if ms < watch_ms() || (told != 0 && ms < told + 10_000) {
+                        continue;
+                    }
+                    slot.told_ms.store(ms, Ordering::Relaxed);
+                    tracing::warn!(
+                        site = SITES[slot.site.load(Ordering::Relaxed) % SITES.len()],
+                        seconds = ms / 1000,
+                        size = slot.size.load(Ordering::Relaxed),
+                        kind = format_args!("{:#x}", slot.kind.load(Ordering::Relaxed)),
+                        flags = format_args!("{:#x}", slot.flags.load(Ordering::Relaxed)),
+                        lowest = format_args!("{:#x}", slot.lowest.load(Ordering::Relaxed)),
+                        highest = format_args!("{:#x}", slot.highest.load(Ordering::Relaxed)),
+                        align = slot.align.load(Ordering::Relaxed),
+                        calls_before = WINDOW_CALLS[0].load(Ordering::Relaxed),
+                        "a VirtualAlloc2 call limited to an address window is still in the kernel (VICTORY_XMEM_WATCH_MS)"
+                    );
+                }
+            }
+        });
+        if let Err(error) = spawned {
+            tracing::warn!(%error, "no watcher for VirtualAlloc2 calls limited to an address window");
+        }
+    });
+}
+
+/// `call`, a `VirtualAlloc2` limited to `[lowest, highest]`, noted for
+/// [`watcher`] while it runs, and told when it took 50 ms or more.
+#[allow(clippy::too_many_arguments)]
+fn timed_in_window(
+    site: Site,
+    size: usize,
+    kind: u32,
+    flags: u64,
+    (lowest, highest): (usize, usize),
+    align: usize,
+    call: impl FnOnce() -> *mut c_void,
+) -> *mut c_void {
+    if watch_ms() == 0 {
+        return call();
+    }
+    watcher();
+    let begun = now_us();
+    let slot = IN_FLIGHT
+        .iter()
+        .find(|s| s.started_us.compare_exchange(0, begun, Ordering::AcqRel, Ordering::Relaxed).is_ok());
+    if let Some(s) = slot {
+        s.site.store(site as usize, Ordering::Relaxed);
+        s.size.store(size, Ordering::Relaxed);
+        s.kind.store(u64::from(kind), Ordering::Relaxed);
+        s.flags.store(flags, Ordering::Relaxed);
+        s.lowest.store(lowest, Ordering::Relaxed);
+        s.highest.store(highest, Ordering::Relaxed);
+        s.align.store(align, Ordering::Relaxed);
+        s.told_ms.store(0, Ordering::Relaxed);
+    }
+    let at = call();
+    let us = now_us().saturating_sub(begun);
+    if let Some(s) = slot {
+        s.started_us.store(0, Ordering::Release);
+    }
+    let n = WINDOW_CALLS[0].fetch_add(1, Ordering::Relaxed) + 1;
+    WINDOW_CALLS[1].fetch_add(us, Ordering::Relaxed);
+    WINDOW_CALLS[2].fetch_max(us, Ordering::Relaxed);
+    if us >= 50_000 {
+        tracing::info!(
+            site = SITES[site as usize],
+            ms = us / 1000,
+            size,
+            kind = format_args!("{kind:#x}"),
+            flags = format_args!("{flags:#x}"),
+            align,
+            at = format_args!("{at:p}"),
+            "a slow VirtualAlloc2 call limited to an address window"
+        );
+    }
+    if n.is_power_of_two() && n >= 1024 {
+        tracing::info!(
+            calls = n,
+            total_ms = WINDOW_CALLS[1].load(Ordering::Relaxed) / 1000,
+            longest_ms = WINDOW_CALLS[2].load(Ordering::Relaxed) / 1000,
+            "VirtualAlloc2 calls limited to an address window, since the start"
+        );
+    }
+    at
+}
+
 pub extern "system" fn XMemVirtualAlloc(
     base: *mut c_void,
     size: usize,
@@ -249,7 +415,12 @@ pub extern "system" fn XMemVirtualAlloc(
             constrained.into(),
         )
     };
-    let mut at = allocate(kind);
+    let mut at = if constrained {
+        let align = requirements.Alignment;
+        timed_in_window(Site::VirtualAlloc, size, kind, flags, (lowest, highest), align, || allocate(kind))
+    } else {
+        allocate(kind)
+    };
     if at.is_null() && watch_placement {
         // Keep the title's placement usable if the host refuses to watch it.
         kind &= !MEM_WRITE_WATCH;
@@ -433,19 +604,14 @@ fn watched_reservation(layout: Layout) -> *mut c_void {
     let mut parameter = MEM_EXTENDED_PARAMETER::default();
     parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
     parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
-    // SAFETY: the host chooses an address within `requirements`, which
-    // outlives the call via `parameter`.
-    unsafe {
-        VirtualAlloc2(
-            GetCurrentProcess(),
-            std::ptr::null_mut(),
-            layout.size().next_multiple_of(PAGE),
-            MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
-            PAGE_READWRITE,
-            &mut parameter,
-            1,
-        )
-    }
+    let size = layout.size().next_multiple_of(PAGE);
+    let kind = MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH;
+    let align = requirements.Alignment;
+    timed_in_window(Site::LargeAlloc, size, kind, 0, (lowest, highest), align, || {
+        // SAFETY: the host chooses an address within `requirements`, which
+        // outlives the call via `parameter`.
+        unsafe { VirtualAlloc2(GetCurrentProcess(), std::ptr::null_mut(), size, kind, PAGE_READWRITE, &mut parameter, 1) }
+    })
 }
 
 type AllocRoutine = extern "system" fn(usize, u64) -> *mut c_void;
