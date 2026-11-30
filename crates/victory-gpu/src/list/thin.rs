@@ -487,8 +487,24 @@ fn back_list(kind: u32) -> This {
     list
 }
 
+/// Translating threads by default for a PC with `logical` hardware threads:
+/// 8 from 16 on, as before; below that a third of them, at least 3. On a
+/// Ryzen 5 5600T (12) the CPU was full in the cutscene (81% busy, some 10
+/// threads waiting to run) and 8 translators took cores from the title's
+/// threads: with 4, 24.9 against 24.1 fps and 14.4 against 17.9% of frames
+/// over 50 ms (three runs each); with 2, worse than 8.
+fn default_threads(logical: usize) -> usize {
+    if logical >= 16 { 8 } else { (logical / 3).max(3) }
+}
+
 fn start() {
-    let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
+    let logical = std::thread::available_parallelism().map_or(16, |n| n.get());
+    let threads = std::env::var("VICTORY_THIN_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or_else(|| default_threads(logical))
+        .clamp(1, 32);
+    tracing::info!(threads, logical, "command-list translators (VICTORY_THIN_THREADS)");
     for i in 0..threads {
         let worker = move || {
             crate::cores::keep_list_worker("victory-list");
@@ -1532,5 +1548,17 @@ mod tests {
         std::hint::black_box(&mut slot)[1] = 99;
         assert_eq!(kept[1], 2);
         assert_eq!(record(0), [0; RECORD]);
+    }
+}
+
+#[cfg(test)]
+mod default_thread_tests {
+    #[test]
+    fn translators_follow_the_cpu_below_sixteen_threads() {
+        assert_eq!(super::default_threads(12), 4);
+        assert_eq!(super::default_threads(8), 3);
+        assert_eq!(super::default_threads(4), 3);
+        assert_eq!(super::default_threads(16), 8);
+        assert_eq!(super::default_threads(32), 8);
     }
 }
