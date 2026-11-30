@@ -84,10 +84,10 @@ on it is AMD's FSR 3 at 2x, or DLSS multi frame generation through the separate 
 3. Double-click it. Windows may say the publisher is unknown (the file is not
    signed): "More info", then "Run anyway".
 
-The supported Xbox Series build shows the stock Victory keyboard prompts by
-default. Animated hold prompts retain their original icons.
-Use `--set VICTORY_PROMPTS=gamepad` with `victory play` to show Xbox prompts.
-The optional custom mouse-and-keyboard profile continues to use gamepad prompts.
+Prompts follow the F1 settings only, nothing is detected: Xbox button prompts
+by default, keyboard keys when CONTROLS is KEYBOARD or MOUSE AND KEYBOARD is on.
+Animated hold prompts keep their original icons. A custom mouse-and-keyboard
+bindings file keeps the gamepad pictures.
 
 - The first start asks once whether to download NVIDIA's DLSS and frame
   generation files (about 70 MB) from NVIDIA's own GitHub. They are NVIDIA's
@@ -428,7 +428,8 @@ speed, in the picture and in simply being able to play it:
 - **The F1 settings menu**, in every build: DLSS, frame generation, frame rate
   cap, console profile, picture size, the light estimates and the main speed
   switches, saved to `victory-settings.txt` and applied at the next start
-  ("SAVE AND RESTART NOW" does that for you; lines marked LIVE change at once).
+  ("SAVE AND RESTART NOW" does that for you, "SAVE AND CLOSE GAME" saves and
+  closes the game; lines marked LIVE change at once).
 - **The F3 stats panel**, in every build: frame rate and frame time, frames
   shown with frame generation, draws, how busy the GPU and the submitting
   thread are, copies, RAM and VRAM. The menu switches it too.
