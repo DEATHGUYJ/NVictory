@@ -145,6 +145,16 @@ pub(crate) fn log(frames: f64) {
             u8::from(taken()),
         );
     }
+    let why: Vec<f64> = DIRECT_WHY.iter().map(|w| w.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    if why.iter().any(|&w| w > 0.0) {
+        tracing::info!(
+            "pieces landed through the title's own address per frame, by what its views hold of them: in no view {:.0},              partly {:.0}, all from more than one place {:.0}, one run {:.0}",
+            why[0],
+            why[1],
+            why[2],
+            why[3],
+        );
+    }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     if s[stat::PIECES] == 0.0 && s[stat::REST] == 0.0 {
         return;
@@ -538,6 +548,11 @@ fn taken() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_TAKEN").is_none_or(|v| v != "0"))
 }
 
+/// Since the last frame-rate line: pieces put through the title's own
+/// address, by what its views hold of them: nothing (memory of no section),
+/// a part, all from more than one place, one run (no view of ours made).
+static DIRECT_WHY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
 /// Since the last frame-rate line: blocks landed in beside the guards, and
 /// those of them the copy was noted as up to date with.
 static TAKEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -618,6 +633,16 @@ unsafe fn piece_at(
     let beside = if reading.is_some() || beside && anytime() { crate::inplace::beside(title, end) } else { None };
     count(stat::PIECES, 1);
     count(if beside.is_some() { stat::BESIDE } else { stat::DIRECT }, 1);
+    if beside.is_none() {
+        // Why not beside: what the title's views hold of the piece.
+        let why = match crate::inplace::cover(title, end) {
+            crate::inplace::Cover::None => 0,
+            crate::inplace::Cover::Holes => 1,
+            crate::inplace::Cover::Scattered => 2,
+            crate::inplace::Cover::Run(..) => 3,
+        };
+        DIRECT_WHY[why].fetch_add(1, Ordering::Relaxed);
+    }
     // The pages that differ, before any is written: none, and the guard
     // stays; else it is opened once for the piece.
     let mut differing = [true; BLOCK / PAGE + 1];
