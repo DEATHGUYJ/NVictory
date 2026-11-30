@@ -115,7 +115,10 @@ pub(crate) mod stat {
     pub(crate) const HAD_BYTES: usize = 24;
     /// Jobs.
     pub(crate) const JOBS: usize = 25;
-    pub(crate) const COUNT: usize = 26;
+    /// Of [`NOTES`]: guards opened before a write through the title's own
+    /// address (the rest is noting what went in beside them).
+    pub(crate) const OPENING: usize = 26;
+    pub(crate) const COUNT: usize = 27;
 }
 
 static STATS: [AtomicU64; stat::COUNT] = [const { AtomicU64::new(0) }; stat::COUNT];
@@ -135,6 +138,7 @@ pub(crate) fn spent(which: usize, from: std::time::Instant) -> std::time::Instan
 pub(crate) fn log(frames: f64) {
     reads::log(frames);
     leave::log(frames);
+    crate::descriptor::host::remap_log(frames);
     let t: Vec<f64> = TAKEN.iter().map(|t| t.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     if t[0] > 0.0 {
         tracing::info!(
@@ -165,7 +169,7 @@ pub(crate) fn log(frames: f64) {
         "landing per frame (VICTORY_LAND={}, {} threads): which pieces to fetch {:.2} ms, then the fetches (the relay's line); \
          looking through copies in the PC's memory {:.2} ms beside them and {:.2} ms more; merging what was fetched {:.2} ms \
          ({:.2} ms on all threads, {:.0} jobs), merging the others {:.2} ms ({:.2} on all threads); of the threads' time \
-         {:.2} ms waiting for the title's bytes going in, {:.2} ms opening or noting guards; then ranges done with {:.2} ms, \
+         {:.2} ms waiting for the title's bytes going in, {:.2} ms opening or noting guards ({:.2} opening them for pieces through the title's address); then ranges done with {:.2} ms, \
          read-backs and lists {:.2}, the title told {:.2}, the rest {:.2}",
         u8::from(on()),
         threads(),
@@ -179,6 +183,7 @@ pub(crate) fn log(frames: f64) {
         ms(stat::BACK_ALL),
         ms(stat::LOCK),
         ms(stat::NOTES),
+        ms(stat::OPENING),
         ms(stat::DONE),
         ms(stat::READ_BACKS),
         ms(stat::TOLD),
@@ -667,6 +672,7 @@ unsafe fn piece_at(
             reads::again(from, to - from);
         }
         crate::watch::landing(from, to - from);
+        count(stat::OPENING, opening.elapsed().as_micros() as u64);
         spent(stat::NOTES, opening);
     }
     let into = beside.unwrap_or(title);

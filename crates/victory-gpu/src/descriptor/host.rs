@@ -966,6 +966,36 @@ pub(crate) fn page_written(at: usize, len: usize) {
 
 /// Recent title memory mappings, unmaps and writes, shared by all view heaps.
 static REMAPPED: Mutex<RemapQueue> = Mutex::new(RemapQueue::new());
+
+/// Since the last frame-rate line, of [`REMAPPED`]: compactions of the
+/// unpublished ranges and those ranges summed over them; ranges recorded and
+/// the microseconds that took; snapshots taken, the microseconds the lock was
+/// held for them, and those that found history gone (a full rescan).
+static REMAP_PROF: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
+/// For the frame-rate line: what the history of remapped ranges cost.
+pub(crate) fn remap_log(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let p: Vec<u64> = REMAP_PROF.iter().map(|c| c.swap(0, Relaxed)).collect();
+    if p[2] == 0 && p[4] == 0 {
+        return;
+    }
+    let f = |v: u64| v as f64 / frames;
+    tracing::info!(
+        "remapped ranges per frame: {:.0} recorded in {:.2} ms (lock held), {:.1} compactions of {:.0} unpublished ranges each;          {:.1} snapshots holding the lock {:.2} ms, {:.2} of them a full rescan; {} in history now",
+        f(p[2]),
+        f(p[3]) / 1000.0,
+        f(p[0]),
+        if p[0] == 0 { 0.0 } else { p[1] as f64 / p[0] as f64 },
+        f(p[4]),
+        f(p[5]) / 1000.0,
+        f(p[6]),
+        {
+            let r = REMAPPED.lock().unwrap_or_else(|e| e.into_inner());
+            r.ranges.len() + r.pending.len()
+        },
+    );
+}
 const REMAP_LIMIT: usize = 1 << 15;
 
 struct RemapQueue {
@@ -973,6 +1003,23 @@ struct RemapQueue {
     latest: u64,
     evicted: u64,
     published: u64,
+    /// Ranges recorded since the last snapshot, joined, by start
+    /// ([`remap_pending_on`]): they go into `ranges` when a heap takes one.
+    pending: std::collections::BTreeMap<u64, u64>,
+}
+
+/// Whether ranges recorded between snapshots are joined in a map as they come
+/// and put into the history at the next snapshot (`VICTORY_REMAP_PENDING=0`:
+/// they go into the history at once, and once it is full every range that
+/// does not touch the last one drains, sorts and joins all those since the
+/// snapshot, as before). The history was full all the time, and in the
+/// cutscene on an RTX 3080 up to 2,900 ranges a frame each compacted some 900
+/// unpublished ones under the lock: 2-44 ms a frame of it held, the landing's
+/// threads waiting on it. Unpublished ranges all come after every heap's
+/// cursor, so which of them came first never mattered.
+fn remap_pending_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REMAP_PENDING").is_none_or(|v| v != "0"))
 }
 
 impl RemapQueue {
@@ -982,14 +1029,61 @@ impl RemapQueue {
             latest: 0,
             evicted: 0,
             published: 0,
+            pending: std::collections::BTreeMap::new(),
         }
+    }
+
+    /// Ranges held: in the history, and waiting for the next snapshot.
+    #[cfg(test)]
+    fn held(&self) -> usize {
+        self.ranges.len() + self.pending.len()
+    }
+
+    fn record(&mut self, start: u64, end: u64, limit: usize) -> bool {
+        if remap_pending_on() { self.record_pending(start, end, limit) } else { self.record_compacting(start, end, limit) }
+    }
+
+    /// [`Self::record`] into [`Self::pending`]: joined with what it touches
+    /// there; when more is held than `limit`, the oldest published range goes
+    /// (as the other way), or with none left the lowest pending one and every
+    /// cursor before now (all of them) rescans.
+    fn record_pending(&mut self, start: u64, end: u64, limit: usize) -> bool {
+        self.latest += 1;
+        if limit == 0 {
+            self.evicted = self.latest;
+            return true;
+        }
+        let (mut from, mut to) = (start, end);
+        if let Some((&s, &e)) = self.pending.range(..=from).next_back()
+            && e >= from
+        {
+            from = s;
+            to = to.max(e);
+            self.pending.remove(&s);
+        }
+        while let Some((&s, &e)) = self.pending.range(from..=to).next() {
+            to = to.max(e);
+            self.pending.remove(&s);
+        }
+        self.pending.insert(from, to);
+        let mut overflow = false;
+        while self.ranges.len() + self.pending.len() > limit {
+            overflow = true;
+            if let Some((sequence, _)) = self.ranges.pop_front() {
+                self.evicted = sequence;
+            } else {
+                self.evicted = self.latest;
+                self.pending.pop_first();
+            }
+        }
+        overflow
     }
 
     /// Coalesce overlapping or touching unpublished ranges until a heap takes
     /// a snapshot of the queue. When full, compact the unpublished suffix
     /// before evicting published history so multi-threaded bursts over the
     /// same texture regions do not force spurious full-heap rescans.
-    fn record(&mut self, start: u64, end: u64, limit: usize) -> bool {
+    fn record_compacting(&mut self, start: u64, end: u64, limit: usize) -> bool {
         self.latest += 1;
         if limit == 0 {
             self.evicted = self.latest;
@@ -1009,6 +1103,8 @@ impl RemapQueue {
             let first_unpub = self.ranges.partition_point(|(seq, _)| *seq <= self.published);
             let unpub_len = self.ranges.len() - first_unpub;
             if unpub_len > 0 {
+                REMAP_PROF[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                REMAP_PROF[1].fetch_add(unpub_len as u64, std::sync::atomic::Ordering::Relaxed);
                 let mut unpub: Vec<(u64, u64)> = Vec::with_capacity(unpub_len + 1);
                 for (_, range) in self.ranges.drain(first_unpub..) {
                     unpub.push(range);
@@ -1046,6 +1142,9 @@ impl RemapQueue {
 
     /// `None` means the heap missed an evicted range and must rescan.
     fn snapshot(&mut self, cursor: u64) -> Option<Vec<(u64, u64)>> {
+        for (start, end) in std::mem::take(&mut self.pending) {
+            self.ranges.push_back((self.latest, (start, end)));
+        }
         self.published = self.latest;
         if cursor < self.evicted {
             return None;
@@ -1128,9 +1227,12 @@ pub(crate) fn remapped_ranges(spans: impl IntoIterator<Item = (usize, usize)>) {
         }
         let ranges = ranges.get_or_insert_with(|| REMAPPED.lock().unwrap_or_else(|e| e.into_inner()));
         STALE[1].fetch_add(1, Relaxed);
+        let recording = std::time::Instant::now();
         if ranges.record(start, end, REMAP_LIMIT) {
             STALE[2].fetch_add(1, Relaxed);
         }
+        REMAP_PROF[2].fetch_add(1, Relaxed);
+        REMAP_PROF[3].fetch_add(recording.elapsed().as_micros() as u64, Relaxed);
     }
 }
 
@@ -3573,7 +3675,12 @@ impl HostHeap {
             if remapped.latest == *cursor {
                 return 0;
             }
-            (remapped.latest, remapped.snapshot(*cursor))
+            let taking = std::time::Instant::now();
+            let got = remapped.snapshot(*cursor);
+            REMAP_PROF[4].fetch_add(1, Relaxed);
+            REMAP_PROF[5].fetch_add(taking.elapsed().as_micros() as u64, Relaxed);
+            REMAP_PROF[6].fetch_add(u64::from(got.is_none()), Relaxed);
+            (remapped.latest, got)
         };
         // The history coalesces pages mapped one after the other, but what a
         // heap takes can still touch or overlap: one lookup each.
@@ -8650,7 +8757,7 @@ void main() {
         assert!(!history.record(20, 30, 4));
         assert!(!history.record(10, 20, 4)); // descending-adjacent
         assert!(!history.record(15, 25, 4)); // interior duplicate
-        assert_eq!(history.ranges.len(), 1);
+        assert_eq!(history.held(), 1);
         let first_snap = history.latest;
         assert_eq!(history.snapshot(0), Some(vec![(10, 30)]));
 
