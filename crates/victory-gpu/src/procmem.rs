@@ -74,7 +74,7 @@ pub(crate) struct Region {
 }
 
 /// The committed bytes of the address space by owner.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Census {
     pub(crate) regions: u64,
     /// Private pages at console addresses, and at host addresses.
@@ -191,6 +191,43 @@ fn heaps() -> (u64, u64, usize) {
     }
 }
 
+/// How often the address space is walked for the census, in seconds
+/// (`VICTORY_PROCESS_MEMORY_WALK=<s>`, 60; 5 or less: at every line, as
+/// before). The lines between say the last walk's census.
+///
+/// The walk is one `VirtualQuery` a region, each taking the address space's
+/// lock that the title's page mapping and the guards' protection changes
+/// wait for. With the title's pools cut into 64 KiB views the regions grow
+/// through a session: 102 ms a walk at the start of the opening cutscene,
+/// 1,253 ms over 69,200 regions five minutes in, every five seconds (RTX
+/// 3080 PC, Ryzen 5 5600T, 2026-11-30), about a quarter of a core for a log
+/// line; the thread was running in all 15 of 15 stack snapshots taken.
+fn walk_every() -> std::time::Duration {
+    static EVERY: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| {
+        let s = std::env::var("VICTORY_PROCESS_MEMORY_WALK").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(60);
+        std::time::Duration::from_secs(s)
+    })
+}
+
+/// The census of the last walk, walked again when [`walk_every`] has passed:
+/// the census, how long its walk took, and how long ago it was made.
+fn census() -> (Census, std::time::Duration, std::time::Duration) {
+    static LAST: std::sync::Mutex<Option<(std::time::Instant, std::time::Duration, Census)>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, took, census)) = last.as_ref()
+        && walk_every() > std::time::Duration::from_secs(5)
+        && at.elapsed() < walk_every()
+    {
+        return (census.clone(), *took, at.elapsed());
+    }
+    let started = std::time::Instant::now();
+    let census = tally(committed_regions(), |at| at < HOST);
+    let took = started.elapsed();
+    *last = Some((std::time::Instant::now(), took, census.clone()));
+    (census, took, std::time::Duration::ZERO)
+}
+
 /// Whether the line is made (`VICTORY_PROCESS_MEMORY=0`: not).
 fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -216,10 +253,9 @@ pub(crate) fn line() {
 
 fn log() {
     static N: AtomicU64 = AtomicU64::new(0);
-    let started = std::time::Instant::now();
     let (working, private) = process_memory();
-    let census = tally(committed_regions(), |at| at < HOST);
-    let walked = started.elapsed();
+    // The walk's time, of the walk the census comes from ([`census`]).
+    let (census, walked, _age) = census();
     let mb = |b: u64| b >> 20;
     let (free, _) = system_memory();
     let [shaders, shader_bytes, translated, translated_bytes, library, saved, trimmed] = crate::pipeline::kept();
