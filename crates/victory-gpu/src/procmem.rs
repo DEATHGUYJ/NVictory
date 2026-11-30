@@ -84,6 +84,16 @@ pub(crate) struct Census {
     pub(crate) image: u64,
     /// The largest regions at host addresses: address, bytes, kind.
     pub(crate) biggest: Vec<(usize, u64, Kind)>,
+    /// Committed bytes at console addresses by band ([`BANDS`]): private, mapped.
+    pub(crate) bands: [[u64; 2]; 3],
+}
+
+/// Bands of console addresses: below 4 GiB, the title's window of
+/// `XMemVirtualAlloc` (4 GiB to 128 GiB), and above it up to 1 TiB.
+const BANDS: [usize; 2] = [1 << 32, 1 << 37];
+
+fn band(at: usize) -> usize {
+    BANDS.iter().filter(|&&b| at >= b).count()
 }
 
 /// Sorts committed `regions` by owner; `in_title` says whether an address
@@ -93,6 +103,9 @@ pub(crate) fn tally(regions: impl IntoIterator<Item = Region>, in_title: impl Fn
     for r in regions {
         c.regions += 1;
         let title = r.kind != Kind::Image && in_title(r.base);
+        if title {
+            c.bands[band(r.base)][usize::from(r.kind == Kind::Mapped)] += r.size;
+        }
         match (r.kind, title) {
             (Kind::Private, true) => c.private[0] += r.size,
             (Kind::Private, false) => c.private[1] += r.size,
@@ -296,7 +309,7 @@ fn log() {
          containers {} ({} MB), translated shaders {} ({} MB host code), host copies of title memory {} ({} MB), XMem \
          heap blocks {} ({} MB); the pipeline library file {} MB, last save {} MB, {} MB let go from memory | in the \
          PC's memory shared with the card: staging of textures {} MB, upload buffers held by lists {} ({} MB) | named \
-         {} MB, unnamed {} MB of the private bytes; largest at host addresses: {}{heaps}",
+         {} MB, unnamed {} MB of the private bytes; largest at host addresses: {}{heaps} | console addresses by band, private/mapped MB:          below 4 GiB {}/{}, the title's window to 128 GiB {}/{}, above it {}/{}",
         mb(private),
         mb(working),
         mb(seen),
@@ -328,6 +341,12 @@ fn log() {
         mb(found),
         mb(private.saturating_sub(found)),
         if biggest.is_empty() { "none".to_owned() } else { biggest.join(", ") },
+        mb(census.bands[0][0]),
+        mb(census.bands[0][1]),
+        mb(census.bands[1][0]),
+        mb(census.bands[1][1]),
+        mb(census.bands[2][0]),
+        mb(census.bands[2][1]),
     );
 }
 
@@ -372,7 +391,8 @@ mod tests {
 
     #[test]
     fn a_walk_of_this_process_finds_what_it_holds() {
-        let big = vec![1u8; 64 << 20];
+        // (black_box: a release build would leave out a vector nothing reads.)
+        let big = std::hint::black_box(vec![1u8; 64 << 20]);
         let c = tally(committed_regions(), |_| false);
         assert!(c.private[1] >= 64 << 20, "{} MB private", c.private[1] >> 20);
         assert!(c.image > 0);
