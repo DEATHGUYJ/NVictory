@@ -71,6 +71,8 @@ pub(crate) struct Region {
     pub(crate) base: usize,
     pub(crate) size: u64,
     pub(crate) kind: Kind,
+    /// The base of the allocation (reservation) the region is part of.
+    pub(crate) allocation: usize,
 }
 
 /// The committed bytes of the address space by owner.
@@ -86,6 +88,9 @@ pub(crate) struct Census {
     pub(crate) biggest: Vec<(usize, u64, Kind)>,
     /// Committed bytes at console addresses by band ([`BANDS`]): private, mapped.
     pub(crate) bands: [[u64; 2]; 3],
+    /// The allocations with the most committed private bytes in the title's
+    /// window ([`BANDS`]): base, bytes, largest first.
+    pub(crate) window_allocations: Vec<(usize, u64)>,
 }
 
 /// Bands of console addresses: below 4 GiB, the title's window of
@@ -100,11 +105,15 @@ fn band(at: usize) -> usize {
 /// is the title's (a console address).
 pub(crate) fn tally(regions: impl IntoIterator<Item = Region>, in_title: impl Fn(usize) -> bool) -> Census {
     let mut c = Census::default();
+    let mut by_allocation: std::collections::HashMap<usize, u64> = std::collections::HashMap::new();
     for r in regions {
         c.regions += 1;
         let title = r.kind != Kind::Image && in_title(r.base);
         if title {
             c.bands[band(r.base)][usize::from(r.kind == Kind::Mapped)] += r.size;
+            if band(r.base) == 1 && r.kind == Kind::Private {
+                *by_allocation.entry(r.allocation).or_default() += r.size;
+            }
         }
         match (r.kind, title) {
             (Kind::Private, true) => c.private[0] += r.size,
@@ -121,6 +130,10 @@ pub(crate) fn tally(regions: impl IntoIterator<Item = Region>, in_title: impl Fn
             }
         }
     }
+    let mut top: Vec<(usize, u64)> = by_allocation.into_iter().collect();
+    top.sort_unstable_by_key(|&(_, b)| std::cmp::Reverse(b));
+    top.truncate(12);
+    c.window_allocations = top;
     c
 }
 
@@ -147,7 +160,12 @@ fn committed_regions() -> Vec<Region> {
                 _ => None,
             };
             if let Some(kind) = kind {
-                out.push(Region { base: info.BaseAddress as usize, size: info.RegionSize as u64, kind });
+                out.push(Region {
+                    base: info.BaseAddress as usize,
+                    size: info.RegionSize as u64,
+                    kind,
+                    allocation: info.AllocationBase as usize,
+                });
             }
         }
         match (info.BaseAddress as usize).checked_add(info.RegionSize) {
@@ -309,7 +327,7 @@ fn log() {
          containers {} ({} MB), translated shaders {} ({} MB host code), host copies of title memory {} ({} MB), XMem \
          heap blocks {} ({} MB); the pipeline library file {} MB, last save {} MB, {} MB let go from memory | in the \
          PC's memory shared with the card: staging of textures {} MB, upload buffers held by lists {} ({} MB) | named \
-         {} MB, unnamed {} MB of the private bytes; largest at host addresses: {}{heaps} | console addresses by band, private/mapped MB:          below 4 GiB {}/{}, the title's window to 128 GiB {}/{}, above it {}/{}",
+         {} MB, unnamed {} MB of the private bytes; largest at host addresses: {}{heaps} | console addresses by band, private/mapped MB:          below 4 GiB {}/{}, the title's window to 128 GiB {}/{} (most in one allocation: {}), above it {}/{}",
         mb(private),
         mb(working),
         mb(seen),
@@ -345,6 +363,7 @@ fn log() {
         mb(census.bands[0][1]),
         mb(census.bands[1][0]),
         mb(census.bands[1][1]),
+        census.window_allocations.iter().map(|&(at, b)| format!("{at:#x} {} MB", mb(b))).collect::<Vec<_>>().join(", "),
         mb(census.bands[2][0]),
         mb(census.bands[2][1]),
     );
@@ -355,7 +374,7 @@ mod tests {
     use super::*;
 
     fn region(base: usize, size: u64, kind: Kind) -> Region {
-        Region { base, size, kind }
+        Region { base, size, kind, allocation: base }
     }
 
     #[test]
