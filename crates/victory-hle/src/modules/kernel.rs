@@ -1048,6 +1048,62 @@ fn remap_mask(mask: usize, order: &[u8]) -> usize {
     out
 }
 
+/// Each distinct placement the title asks for, logged once (of the first
+/// 64): which call, the value asked, what was given, and the thread's
+/// priority then. What the title tells about its threads' roles.
+#[cfg(windows)]
+fn note_placement(call: &'static str, thread: *mut c_void, asked: u64, given: u64) {
+    static SEEN: std::sync::Mutex<Vec<(&'static str, u64)>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() >= 64 || seen.contains(&(call, asked)) {
+        return;
+    }
+    seen.push((call, asked));
+    drop(seen);
+    // SAFETY: the title's thread handle.
+    let priority = unsafe { windows_sys::Win32::System::Threading::GetThreadPriority(thread) };
+    tracing::info!(
+        call,
+        asked = format_args!("{asked:#x}"),
+        given = format_args!("{given:#x}"),
+        priority,
+        "a title thread's placement (logged once per value)"
+    );
+}
+
+/// Passed on as asked; logged ([`note_placement`]).
+#[cfg(windows)]
+pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
+    note_placement("SetThreadAffinityMask", thread, mask as u64, mask as u64);
+    // SAFETY: the title's arguments.
+    unsafe { windows_sys::Win32::System::Threading::SetThreadAffinityMask(thread, mask) }
+}
+
+/// Passed on as asked; logged ([`note_placement`]).
+#[cfg(windows)]
+pub extern "system" fn SetThreadIdealProcessor(thread: *mut c_void, processor: u32) -> u32 {
+    note_placement("SetThreadIdealProcessor", thread, u64::from(processor), u64::from(processor));
+    // SAFETY: the title's arguments.
+    unsafe { windows_sys::Win32::System::Threading::SetThreadIdealProcessor(thread, processor) }
+}
+
+/// Passed on as asked; logged ([`note_placement`]).
+#[cfg(windows)]
+pub extern "system" fn SetThreadIdealProcessorEx(
+    thread: *mut c_void,
+    ideal: *const windows_sys::Win32::System::Kernel::PROCESSOR_NUMBER,
+    previous: *mut windows_sys::Win32::System::Kernel::PROCESSOR_NUMBER,
+) -> i32 {
+    if !ideal.is_null() {
+        // SAFETY: the title passes a processor number to read.
+        let n = unsafe { *ideal };
+        let v = (u64::from(n.Group) << 8) | u64::from(n.Number);
+        note_placement("SetThreadIdealProcessorEx", thread, v, v);
+    }
+    // SAFETY: the title's arguments.
+    unsafe { windows_sys::Win32::System::Threading::SetThreadIdealProcessorEx(thread, ideal, previous) }
+}
+
 /// [`title_affinity`].
 #[cfg(windows)]
 pub extern "system" fn SetThreadGroupAffinity(
@@ -1082,8 +1138,25 @@ pub extern "system" fn SetThreadGroupAffinity(
             asked.Mask = mapped;
         }
     }
+    // SAFETY: the title passes a valid affinity to read.
+    let title_mask = unsafe { (*affinity).Mask } as u64;
+    note_placement("SetThreadGroupAffinity", thread, title_mask, asked.Mask as u64);
     // SAFETY: the title's thread handle and out pointer, our copy of its affinity.
-    unsafe { host_set(thread, &asked, previous) }
+    let done = unsafe { host_set(thread, &asked, previous) };
+    if done == 0 {
+        static REFUSED: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+        let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+        if refused.len() < 16 && !refused.contains(&title_mask) {
+            refused.push(title_mask);
+            tracing::warn!(
+                asked = format_args!("{title_mask:#x}"),
+                given = format_args!("{:#x}", asked.Mask),
+                error = %std::io::Error::last_os_error(),
+                "a title thread's affinity was refused by Windows: the thread runs where it did"
+            );
+        }
+    }
+    done
 }
 
 pub(crate) fn module() -> HleModule {
@@ -1130,6 +1203,12 @@ pub(crate) fn module() -> HleModule {
             hle_export!(SetThreadPriority),
             #[cfg(windows)]
             hle_export!(SetThreadGroupAffinity),
+            #[cfg(windows)]
+            hle_export!(SetThreadAffinityMask),
+            #[cfg(windows)]
+            hle_export!(SetThreadIdealProcessor),
+            #[cfg(windows)]
+            hle_export!(SetThreadIdealProcessorEx),
         ],
     }
 }

@@ -274,6 +274,7 @@ pub(crate) fn line() {
         return;
     }
     let started = std::thread::Builder::new().name("victory-process-memory".into()).spawn(|| {
+        crate::threadcensus::line();
         log();
         WALKING.store(false, Relaxed);
     });

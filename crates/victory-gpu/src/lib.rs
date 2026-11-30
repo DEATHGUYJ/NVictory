@@ -98,6 +98,8 @@ mod inplace;
 #[cfg(windows)]
 mod port;
 #[cfg(windows)]
+mod threadcensus;
+#[cfg(windows)]
 mod port_cbv;
 #[cfg(windows)]
 mod land;
