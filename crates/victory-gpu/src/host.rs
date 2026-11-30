@@ -9876,7 +9876,7 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
         #[cfg(feature = "diagnostics")]
-        if let Some([front, behind]) = self.span_lists(h.fence) {
+        if let Some([front, behind]) = self.span_lists() {
             h.lists.insert(0, Some(front));
             h.lists.push(Some(behind));
             h.firsts.iter_mut().for_each(|first| *first += 1);
