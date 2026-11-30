@@ -69,6 +69,29 @@ static REGIONS: Mutex<BTreeMap<usize, [u64; 5]>> = Mutex::new(BTreeMap::new());
 
 const REGION: usize = 1 << 20;
 
+/// Since the start: first touches by our code, by the touching instruction's
+/// offset in our image and the offsets of the four callers of ours beneath
+/// it (resolved against victory.pdb, e.g. cdb's `ln`).
+static WHERE: Mutex<BTreeMap<[usize; 5], u64>> = Mutex::new(BTreeMap::new());
+
+/// The faulting thread's callers in our image, as offsets, below the
+/// exception dispatch: a walk from the handler goes on through
+/// KiUserExceptionDispatcher into the stack that faulted.
+fn callers(from: usize, to: usize) -> [usize; 4] {
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+    let mut frames = [std::ptr::null_mut(); 40];
+    // SAFETY: room for the frames asked for.
+    let n = unsafe { RtlCaptureStackBackTrace(0, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) } as usize;
+    let ours = |f: &*mut core::ffi::c_void| (from..to).contains(&(*f as usize));
+    // The handler's own frames, then the system's dispatch, then the faulting stack.
+    let skip = frames[..n].iter().position(|f| !ours(f)).unwrap_or(n);
+    let mut out = [0; 4];
+    for (o, f) in out.iter_mut().zip(frames[skip..n].iter().skip_while(|f| !ours(f)).filter(|f| ours(f)).skip(1)) {
+        *o = *f as usize - from;
+    }
+    out
+}
+
 fn region(page: usize, which: usize, by: u64) {
     let mut r = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
     r.entry(page * PAGE / REGION).or_default()[which] += by;
@@ -229,6 +252,11 @@ unsafe extern "system" fn on_fault(info: *mut EXCEPTION_POINTERS) -> i32 {
         1,
     );
     count(n::FRAMES, crate::frame::current().saturating_sub(frame));
+    if by_us {
+        let c = callers(from, to);
+        let key = [r.ExceptionAddress as usize - from, c[0], c[1], c[2], c[3]];
+        *WHERE.lock().unwrap_or_else(|e| e.into_inner()).entry(key).or_default() += 1;
+    }
     region(at / PAGE, if by_us { 4 } else if write { 3 } else { 2 }, 1);
     EXCEPTION_CONTINUE_EXECUTION
 }
@@ -289,6 +317,14 @@ pub(super) fn log(frames: f64) {
         list.join(", "),
         read.join(", "),
     );
+    let mut at: Vec<([usize; 5], u64)> = WHERE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(&k, &v)| (k, v)).collect();
+    at.sort_by_key(|&(_, v)| std::cmp::Reverse(v));
+    let at: Vec<String> = at
+        .iter()
+        .take(10)
+        .map(|(k, v)| format!("{v} at {}", k.iter().map(|o| format!("{o:#x}")).collect::<Vec<_>>().join("<")))
+        .collect();
+    tracing::info!("first touches by our code since the start, by instruction (VICTORY_LAND_READS=1): {}", at.join(", "));
 }
 
 #[cfg(test)]
