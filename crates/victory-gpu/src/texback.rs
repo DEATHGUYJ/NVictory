@@ -294,6 +294,11 @@ fn give_read_back(raw: RawReadBack) {
 
 /// Frees all idle read-back buffers when host memory is pressured.
 pub(crate) fn trim_read_backs() {
+    // Kept under pressure ([`keep_under_pressure`]): not emptied each second
+    // only to be made again.
+    if keep_under_pressure() && crate::residency::pressured() {
+        return;
+    }
     let freed = READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner()).clear();
     drop(freed);
 }

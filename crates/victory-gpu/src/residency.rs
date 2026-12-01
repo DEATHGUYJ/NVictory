@@ -296,11 +296,40 @@ fn scaled_default_with(small_ram: bool, found: Option<u64>, small: u64, large: u
     found.unwrap_or(if small_ram { small } else { large })
 }
 
+/// The PC's free memory (bytes) at or under which pressure starts, and over
+/// which it clears: 3 and 5 GiB on a PC with under 24 GiB of RAM, as before;
+/// on a larger one 2 and 3 GiB (`VICTORY_PRESSURE_GB=<start>,<clear>` sets
+/// them). Free memory as the system counts it holds the standby list (pages
+/// it can take back at once): on a 32 GB PC running the title it stands near
+/// 4.4 GB, so one dip under 3 GB (prologue's cutscene, 2026-12-01) held the
+/// layer in pressure for the rest of the session with 5 GB to clear it
+/// (pools let go and made again, fewer spare blocks, slower texture passes)
+/// while 51 GB of commit was still available.
+fn physical_lines() -> (u64, u64) {
+    static LINES: OnceLock<(u64, u64)> = OnceLock::new();
+    *LINES.get_or_init(|| {
+        let asked = std::env::var("VICTORY_PRESSURE_GB").ok().and_then(|v| {
+            let (a, b) = v.split_once(',')?;
+            let (a, b) = (a.trim().parse::<f64>().ok()?, b.trim().parse::<f64>().ok()?);
+            (a > 0.0 && b >= a).then(|| ((a * GIB as f64) as u64, (b * GIB as f64) as u64))
+        });
+        let lines = asked.unwrap_or(if small_host_ram() { (3 * GIB, 5 * GIB) } else { (2 * GIB, 3 * GIB) });
+        tracing::info!(start_mib = lines.0 >> 20, clear_mib = lines.1 >> 20, "host memory pressure lines (VICTORY_PRESSURE_GB)");
+        lines
+    })
+}
+
 fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
+    let (start, clear) = physical_lines();
+    next_pressure_at(was, physical, commit, start, clear)
+}
+
+/// [`next_pressure`] with the free-memory lines given.
+fn next_pressure_at(was: bool, physical: u64, commit: u64, start: u64, clear: u64) -> bool {
     if was {
-        physical < 5 * GIB || commit < 6 * GIB
+        physical < clear || commit < 6 * GIB
     } else {
-        physical <= 3 * GIB || commit <= 4 * GIB
+        physical <= start || commit <= 4 * GIB
     }
 }
 
@@ -444,12 +473,17 @@ mod tests {
 
     #[test]
     fn either_constraint_enters_pressure_and_both_must_recover() {
-        assert!(next_pressure(false, 12 * GIB, 4 * GIB));
-        assert!(next_pressure(false, 3 * GIB, 16 * GIB));
-        assert!(next_pressure(true, 4 * GIB, 7 * GIB));
-        assert!(next_pressure(true, 6 * GIB, 5 * GIB));
-        assert!(!next_pressure(true, 5 * GIB, 6 * GIB));
-        assert!(!next_pressure(false, 4 * GIB, 5 * GIB));
+        assert!(next_pressure_at(false, 12 * GIB, 4 * GIB, 3 * GIB, 5 * GIB));
+        assert!(next_pressure_at(false, 3 * GIB, 16 * GIB, 3 * GIB, 5 * GIB));
+        assert!(next_pressure_at(true, 4 * GIB, 7 * GIB, 3 * GIB, 5 * GIB));
+        assert!(next_pressure_at(true, 6 * GIB, 5 * GIB, 3 * GIB, 5 * GIB));
+        assert!(!next_pressure_at(true, 5 * GIB, 6 * GIB, 3 * GIB, 5 * GIB));
+        assert!(!next_pressure_at(false, 4 * GIB, 5 * GIB, 3 * GIB, 5 * GIB));
+        // A large PC's lines: a dip to 3 GB does not start it, 2 GB does;
+        // it clears over 3 GB.
+        assert!(!next_pressure_at(false, 3 * GIB, 16 * GIB, 2 * GIB, 3 * GIB));
+        assert!(next_pressure_at(false, 2 * GIB, 16 * GIB, 2 * GIB, 3 * GIB));
+        assert!(!next_pressure_at(true, 3 * GIB, 16 * GIB, 2 * GIB, 3 * GIB));
     }
 
     #[test]
