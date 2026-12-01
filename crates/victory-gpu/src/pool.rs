@@ -234,17 +234,29 @@ static UNRIPE: AtomicU64 = AtomicU64::new(0);
 /// The free ranges of a block: start and length, never two that touch.
 struct Ranges(BTreeMap<u64, u64>);
 
+/// [`Ranges::take`]'s rule: the tightest free range (`VICTORY_POOL_TIGHTEST=0`:
+/// the lowest, as before).
+fn tightest_fit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_TIGHTEST").is_none_or(|v| v != "0"))
+}
+
 impl Ranges {
     fn new(size: u64) -> Ranges {
         Ranges(BTreeMap::from([(0, size)]))
     }
 
-    /// The lowest place for `len` bytes at a multiple of `align`.
+    /// The place for `len` bytes at a multiple of `align`: the tightest
+    /// ([`Ranges::tightest`]), or the lowest with `VICTORY_POOL_TIGHTEST=0`.
     fn take(&mut self, len: u64, align: u64) -> Option<u64> {
-        let (start, size, at) = self.0.iter().find_map(|(&start, &size)| {
-            let at = start.next_multiple_of(align);
-            (at + len <= start + size).then_some((start, size, at))
-        })?;
+        let (start, size, at) = if tightest_fit() {
+            self.tightest(len, align)?
+        } else {
+            self.0.iter().find_map(|(&start, &size)| {
+                let at = start.next_multiple_of(align);
+                (at + len <= start + size).then_some((start, size, at))
+            })?
+        };
         self.0.remove(&start);
         if at > start {
             self.0.insert(start, at - start);
@@ -253,6 +265,35 @@ impl Ranges {
             self.0.insert(at + len, start + size - at - len);
         }
         Some(at)
+    }
+
+    /// The tightest place for `len` bytes at a multiple of `align`: the free
+    /// range with the least left over after the alignment, the lowest such on
+    /// a tie; an exact fit ends the look. First fit took the lowest place
+    /// always, so small pieces were cut from a block's big ranges while its
+    /// small holes stayed: the holes never joined into a whole block to give
+    /// back, and 1.1 to 1.9 GB stood free in blocks while new textures went to
+    /// the PC's memory (RTX 4070 SUPER, 2026-11-28; ~1 GB free in some 880
+    /// ranges on an RTX 3080, 2026-12-01). From readmet3xt-lab/foxhound
+    /// 47bd47b7 (foxhound PR #54 by hatefulpineapple). The free range's start
+    /// and length, and the place.
+    fn tightest(&self, len: u64, align: u64) -> Option<(u64, u64, u64)> {
+        let mut best: Option<(u64, u64, u64, u64)> = None;
+        for (&start, &size) in self.0.iter() {
+            let at = start.next_multiple_of(align);
+            if at + len > start + size {
+                continue;
+            }
+            let leftover = start + size - at - len;
+            if leftover == 0 {
+                return Some((start, size, at));
+            }
+            // Ascending starts: a strict less keeps the lowest on a tie.
+            if best.is_none_or(|(left, ..)| leftover < left) {
+                best = Some((leftover, start, size, at));
+            }
+        }
+        best.map(|(_, start, size, at)| (start, size, at))
     }
 
     fn give(&mut self, mut start: u64, mut len: u64) {
@@ -1468,6 +1509,25 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
 
 #[cfg(test)]
 mod tests {
+    use super::Ranges;
+
+    #[test]
+    fn a_small_piece_takes_the_tightest_hole() {
+        // Free: 0..100 (100), 200..210 (10), 300..340 (40).
+        let mut r = Ranges::new(1000);
+        let _ = r.take(1000, 1);
+        r.give(0, 100);
+        r.give(200, 10);
+        r.give(300, 40);
+        // 8 bytes go in the 10-byte hole, not the lowest (0..100).
+        assert_eq!(r.tightest(8, 1), Some((200, 10, 200)));
+        // An exact fit ends the look; 40 fits only 300..340 or 0..100: the tighter.
+        assert_eq!(r.tightest(40, 1), Some((300, 40, 300)));
+        // Alignment counts in what is left over.
+        // (At 16 bytes: 300..340 from 304 leaves 28, 0..100 leaves 92, 200..210 cannot.)
+        assert_eq!(r.tightest(8, 16), Some((300, 40, 304)));
+        assert_eq!(r.tightest(200, 1), None);
+    }
     use super::*;
 
     /// What size of buffer is cut from a block, and the piece it takes.
