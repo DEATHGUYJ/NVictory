@@ -38,7 +38,7 @@ generation.
 ## 3. Run
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\play-foxhound.ps1 -Exe 'D:\MyCopy\game_scarlett_master.exe'
+powershell -ExecutionPolicy Bypass -File scripts\play-nvidia.ps1 -Exe 'D:\MyCopy\game_scarlett_master.exe'
 ```
 
 - **F1** in the game: settings menu (DLSS, frame generation, frame rate cap, console profile, picture

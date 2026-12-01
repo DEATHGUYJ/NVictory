@@ -1,29 +1,86 @@
 # NVictory
 
-**NVictory is [DEATHGUYJ](https://github.com/DEATHGUYJ)'s NVIDIA build, set up for an RTX 3080 12 GB,
-a Ryzen 5 5600T (6 cores, 12 threads) and 32 GB of RAM.** Its `combined` branch is
-[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) (on foxhound), with
-NVictory's own additions on top. Everything below this section is that fork's README, kept as it is.
+**NVictory is [DEATHGUYJ](https://github.com/DEATHGUYJ)'s NVIDIA build, set up and measured on an RTX
+3080 12 GB, a Ryzen 5 5600T (6 cores, 12 threads) and 32 GB of RAM.** Its default branch, `combined`, is
+[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) (merged to `7d93ee07`,
+2026-11-30), with fixes from [readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound) and
+NVictory's own work on top. Everything below this section is that fork's README, kept as it is.
 
-What NVictory adds:
+## Running it on this PC
 
-- **Driver watch** (`crates/victory-gpu/src/drvwatch.rs`, from
-  [uiliannn/VItoriaBr](https://github.com/uiliannn/VItoriaBr)): NVIDIA's event-log errors (event 153)
-  are counted and logged; the first one switches the indirect-window path (`VICTORY_INDIRECT_WINDOW`,
-  on in this launcher) off for the rest of the run. `VICTORY_DRIVER_WATCH=0` turns the watch off.
-- **Join parts follow the CPU**: on fewer than 16 threads `play-foxhound.ps1` uses a third of them
-  (4 on the 5600T) instead of 8. `-More @{VICTORY_JOIN_PARTS='8'}` puts it back.
-- **`scripts\test-run.ps1`**: plays for a set time (5 minutes by default), closes the game, and prints
-  the log lines to send back. See [docs/testing-and-running.md](docs/testing-and-running.md).
-- **Ready builds**: every push builds `victory.exe` (release and diag) on GitHub. Actions tab, newest
-  **Build** run, Artifacts.
-- **CI** on this branch, with a check of the PowerShell scripts.
+1. Build or download `victory.exe` (`cargo build --release --locked -p victory`, or the newest **Build**
+   run's artifacts in the Actions tab).
+2. Once after every update of the layer or of the NVIDIA driver, make every shader and pipeline first:
+   `scripts\play-nvidia.ps1 -Exe <...>\game_scarlett_master.exe -Preload` (or
+   `victory.exe preload --all <game folder>`, or F1's PRELOAD SHADERS). It builds all ~6,300 pipelines
+   into the pipeline library; without it the first runs after an update stall for seconds at a time
+   while shaders compile (longest frame 2.9 s before, 0.2 s after).
+3. Play with `scripts\play-nvidia.ps1 -Exe <...>\game_scarlett_master.exe` (the launcher replaced
+   `play-foxhound.ps1` before it is gone). F1 is the settings menu; with a pad that is not a DualSense (a GameSir,
+   say), set CONTROLS to GAMEPAD.
+4. Frame generation on the 3080 is AMD's FSR 3 at 2x: fetch AMD's files once with `Get-AMD-FSR.cmd`,
+   then in F1 set FRAME GENERATION 2X, FRAME GEN TYPE FSR 3, and the frame-rate cap to 60 (a cap of 30
+   caps what is shown). Measured: 18.9 frames made, 37.8 shown.
+5. With 32 GB, keep a page file of 32-64 GB.
 
-On this PC, expect less than the 26-30 frames a second measured below: that was a Ryzen 7 9800X3D
-with 64 GB, and the frame is limited by one CPU thread. The 3080 has DLSS upscaling; frame generation
-on it is AMD's FSR 3 at 2x, or DLSS multi frame generation through the separate MFG Unlocker mod
-(see the table below). With 32 GB, set a page file of
-32-48 GB. None of NVictory's additions has been run on this PC yet.
+`scripts	est-run.ps1` plays for a set time (5 minutes by default), closes the game and prints the log
+lines to send back; see [docs/testing-and-running.md](docs/testing-and-running.md).
+
+## Where it stands on this PC (2026-12-01)
+
+The prologue's cutscene, Series S profile, DLSS Quality: about 24 frames a second. The frame is limited
+by the CPU, not the card: the process keeps 8-10 of the 12 hardware threads busy (the title's own
+threads, the layer's four list translators, its submitting thread), and the card is 70-77 % busy (about
+26.5 ms of card time a frame since the trustno1 merge, 22-23 before it). The line `threads:` in the log
+says where the CPU time goes, every five seconds. Known open items: the runtime's "D3D Background
+Thread"s recompile library-loaded pipelines on 1-1.5 cores every run, preload or not; and the extra card
+time the merge brought.
+
+## What NVictory adds
+
+Every change keeps the old way behind a switch.
+
+**The freeze, fixed.** On this PC the title froze about ten seconds in with a black window:
+`XMemVirtualAlloc` limited to the title's window [4 GiB, 2^37) hung in the kernel when the window was
+full. Reservations there are now placed by our own walk of the address map, and the upload pool gives
+back address space when the title needs it (`VICTORY_XMEM_PLACE=0`: the kernel's search). trustno1's own
+first-fit search comes after the walk, the kernel's last. `VICTORY_XMEM_WATCH_MS` logs a call that does
+not come back.
+
+**CPU time, where this 6-core CPU runs short.**
+
+- The list translators follow the CPU: a third of its hardware threads below 16 (4 here, at least 3), 8
+  from 16 on (`VICTORY_THIN_THREADS`). 4 beat 8 here (24.9 against 24.1 frames a second, 14 % against
+  18 % of frames over 50 ms); 2 lost. The launcher's join parts follow the CPU the same way.
+- The history of remapped ranges joins its ranges in a map until a heap takes a snapshot, instead of
+  compacting the full queue under its lock: 2-44 ms a frame of the lock held went to about 0.3 ms,
+  copy-back 13.6 to 7.9 ms a frame (`VICTORY_REMAP_PENDING=0`: upstream's compaction with its backoff).
+- Host memory pressure is judged by the PC's size: on 24 GiB and more it starts at 2 GiB free and clears
+  over 3 GiB (`VICTORY_PRESSURE_GB=<start>,<clear>`; 3 and 5 below 24 GiB, as before). A 32 GB PC stands
+  near 4.4 GB free with the title running, so one dip held the layer in pressure for the rest of a session.
+- The read-back pool stays under pressure and lets its oldest buffers go when full: ~20 read-back buffers
+  a frame were made and freed again on the translating threads, for no memory saved
+  (`VICTORY_READBACK_POOL_PRESSURED=0`, `VICTORY_READBACK_POOL_LRU=0`).
+
+**From foxhound** (readmet3xt-lab/foxhound, cherry-picked):
+
+- Water on 32-lane cards (NVIDIA): the tiled light program that never ended there no longer leaves dark
+  blocks on the water (`VICTORY_WATER_LOCAL_PLAIN`, `VICTORY_WATER_ALL_WRITE`).
+- On NVIDIA, the console's max/min/med3 and legacy products in exact native forms
+  (`VICTORY_HOST_FLOAT=0`: spelled out as before); bit-exact on the RTX 3080 by its test.
+- The fourth GPU particle emitter from models translates instead of being dropped every frame.
+- A texture takes the tightest free range of the texture blocks, not the lowest, so holes join into
+  blocks that go back (`VICTORY_POOL_TIGHTEST=0`).
+
+**What the log tells.** `threads:` (each thread's CPU time by group; `VICTORY_THREAD_CENSUS=0`),
+`process memory:` (by address band, and the allocations that hold the most), the title's thread
+placement calls and the ones Windows refuses, DirectStorage's five-second summary, and with
+`VICTORY_LAND_READS=1` which code of ours reads back what a landing put into title memory.
+
+**Also:** the driver watch (`crates/victory-gpu/src/drvwatch.rs`, from
+[uiliannn/VItoriaBr](https://github.com/uiliannn/VItoriaBr): NVIDIA's event-log errors counted, the
+first one turning the indirect-window path off; `VICTORY_DRIVER_WATCH=0`), ready builds on every push
+(Actions, newest **Build** run, Artifacts), and CI with a check of the PowerShell scripts.
 
 ---
 
