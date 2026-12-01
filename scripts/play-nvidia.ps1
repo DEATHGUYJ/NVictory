@@ -136,6 +136,11 @@ $settings = @{
     # 95th percentile 56 against 52 (frames less even). Not with frame generation (its swap chain is its own).
     # -More @{VICTORY_PRESENT_QUEUE='0'} turns it off.
     VICTORY_PRESENT_QUEUE = '1'
+    # A submission is prepared while the one before it is sent, by a thread of its own (VICTORY_SUBMIT_SPLIT, from
+    # Biskwit/VIctory-reloaded, on by default there): the submitting thread was the limit, 40-42 ms of a 42 ms frame.
+    # RTX 3080, two runs each: idle in the world 24.8 against 23.9 fps, the cutscene 25.9 against 25.3; the sender works
+    # some 8 ms a frame. -More @{VICTORY_SUBMIT_SPLIT='0'} turns it off.
+    VICTORY_SUBMIT_SPLIT = '1'
     # Shader writes into big write-combined copies stay on the card (-5 ms a frame)
     VICTORY_WC_NO_BACK = '1'; VICTORY_WC_NO_BACK_MIN_KB = '1024'
     # The title's page-mapping copies kept without Windows views (no cutscene freezes at scene cuts)

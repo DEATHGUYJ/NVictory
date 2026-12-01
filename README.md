@@ -53,6 +53,9 @@ not come back.
   frame). Measured here: 23.8 against 22.4 frames a second idle in the world, 25.3 against 24.7 in the
   cutscene; frames a little less even (95th percentile 56 against 52 ms) and up to a frame more latency.
   Frame generation keeps its own swap chain. `-More @{VICTORY_PRESENT_QUEUE='0'}` turns it off.
+- The launcher prepares each submission while the one before it is sent by a thread of its own
+  (`VICTORY_SUBMIT_SPLIT=1`, from Biskwit/VIctory-reloaded): the submitting thread was what held the frame.
+  Measured here: 24.8 against 23.9 frames a second idle in the world, 25.9 against 25.3 in the cutscene.
 - The list translators follow the CPU: half its hardware threads, from 3 to 8 (6 here;
   `VICTORY_THIN_THREADS`). Measured here: 4 beat 8 in the cutscene, and 6 beat 4 both there and idle in
   the world of the first mission (22.6 against 22.2 frames a second, 5-7 % against 9-12 % of frames over
