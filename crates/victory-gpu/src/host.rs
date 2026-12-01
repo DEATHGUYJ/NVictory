@@ -8339,6 +8339,9 @@ impl Host {
                         let bytes: u64 = ranges.iter().map(|&(a, b)| (b - a) as u64).sum();
                         crate::shadow::CARD_STATS[0].fetch_add(bytes, Ordering::Relaxed);
                         crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
+                        let w = 2 * usize::from(shadow.written());
+                        crate::shadow::CARD_SPLIT[w].fetch_add(bytes, Ordering::Relaxed);
+                        crate::shadow::CARD_SPLIT[w + 1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
                         #[cfg(feature = "diagnostics")]
                         traffic::moved(traffic::UP, shadow.span(), ranges.iter().copied());
                         if own.is_none() && before.is_some() && !ranges.is_empty() {
@@ -15354,8 +15357,15 @@ mod present_aside {
 
     /// `VICTORY_PRESENT_ASIDE=1`, or a queue of the swap chain's own ([`own_queue`]).
     pub(super) fn on() -> bool {
+        asked() || own_queue()
+    }
+
+    /// `VICTORY_PRESENT_ASIDE=1`: a swap chain not made on a queue of its own (frame generation's,
+    /// or the main queue's when [`Own::new`] failed) has its `Present` handed over too. Not with
+    /// `VICTORY_PRESENT_QUEUE=1` alone: there only the swap chain on the queue of its own is.
+    pub(super) fn asked() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("VICTORY_PRESENT_ASIDE").is_some_and(|v| v == "1")) || own_queue()
+        *ON.get_or_init(|| std::env::var_os("VICTORY_PRESENT_ASIDE").is_some_and(|v| v == "1"))
     }
 
     /// `VICTORY_PRESENT_QUEUE=1`.
@@ -16666,6 +16676,7 @@ impl Meter {
                     per_frame(5),
                     per_frame(6) / 1e3
                 );
+                crate::shadow::card_split_line(frames);
             }
             {
                 // What the copies' memo of ranges taken whole saved
@@ -17260,7 +17271,7 @@ impl Host {
             let shown = if let Some(own) = p.own.as_mut() {
                 own.hand(&self.queue, &p.swap_chain, &back, p.presents_tearing, frame);
                 windows::core::HRESULT(0)
-            } else if present_aside::on() {
+            } else if present_aside::asked() {
                 present_aside::hand(p.swap_chain.clone(), p.presents_tearing, frame);
                 windows::core::HRESULT(0)
             } else {

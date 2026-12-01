@@ -48,6 +48,11 @@ not come back.
 
 **CPU time, where this 6-core CPU runs short.**
 
+- The launcher presents from a queue and thread of its own (`VICTORY_PRESENT_QUEUE=1`): NVIDIA's Present
+  sleeps until the card has run the frame, and the submitting thread stood still for as long (some 7 ms a
+  frame). Measured here: 23.8 against 22.4 frames a second idle in the world, 25.3 against 24.7 in the
+  cutscene; frames a little less even (95th percentile 56 against 52 ms) and up to a frame more latency.
+  Frame generation keeps its own swap chain. `-More @{VICTORY_PRESENT_QUEUE='0'}` turns it off.
 - The list translators follow the CPU: half its hardware threads, from 3 to 8 (6 here;
   `VICTORY_THIN_THREADS`). Measured here: 4 beat 8 in the cutscene, and 6 beat 4 both there and idle in
   the world of the first mission (22.6 against 22.2 frames a second, 5-7 % against 9-12 % of frames over

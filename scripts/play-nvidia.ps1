@@ -130,6 +130,12 @@ $settings = @{
     # 19.0 on an RTX 4070 Ti SUPER, and it held a menu back (#771). -More @{VICTORY_CARD_AWAKE='1'} turns it on.
     VICTORY_CARD_BUFFERS_MIN_KB = '64'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_INDIRECT_BATCH = '2'
     VICTORY_UPLOAD_AHEAD = '1'; VICTORY_SHOW_AFTER = '1'; VICTORY_MAP_THREADS = '1'
+    # The swap chain on a queue and thread of its own: NVIDIA's Present sleeps until the card has run the frame, and
+    # the submitting thread stood still for as long (7 ms a frame). RTX 3080, two runs each: idle in the world of the
+    # first mission 23.8 against 22.4 fps, the cutscene 25.3 against 24.7; the median frame 41.9 against 43.5 ms, the
+    # 95th percentile 56 against 52 (frames less even). Not with frame generation (its swap chain is its own).
+    # -More @{VICTORY_PRESENT_QUEUE='0'} turns it off.
+    VICTORY_PRESENT_QUEUE = '1'
     # Shader writes into big write-combined copies stay on the card (-5 ms a frame)
     VICTORY_WC_NO_BACK = '1'; VICTORY_WC_NO_BACK_MIN_KB = '1024'
     # The title's page-mapping copies kept without Windows views (no cutscene freezes at scene cuts)

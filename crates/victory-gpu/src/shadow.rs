@@ -545,12 +545,48 @@ pub(crate) fn live_span_bytes() -> u64 {
         + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed)
 }
 
+/// Since the last frame line, of what went up to card sides: bytes and ranges
+/// of copies shaders were never declared to write, then of those they were
+/// ([`Shadow::written`]). A copy no shader writes never lands, so its CPU side
+/// is no merge base: what could be sent without it.
+pub(crate) static CARD_SPLIT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// [`CARD_SPLIT`] as [`card_stats`] last took it: over the same frames as
+/// [`CARD_STATS`].
+static CARD_SPLIT_TAKEN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// For the frame line: [`CARD_SPLIT`], taken, per frame, and the copies in the
+/// card's memory alive now, never written and written, with their bytes.
+pub(crate) fn card_split_line(frames: f64) {
+    let sent: Vec<f64> = CARD_SPLIT_TAKEN.iter().map(|c| c.load(Ordering::Relaxed) as f64 / frames).collect();
+    let (mut copies, mut bytes) = ([0u64; 2], [0u64; 2]);
+    for shadow in CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(std::sync::Weak::upgrade) {
+        let w = usize::from(shadow.written());
+        copies[w] += 1;
+        bytes[w] += shadow.len;
+    }
+    tracing::info!(
+        "copies in the card's memory by whether shaders write them: never {} ({} MB), written {} ({} MB); sent up per frame:          never-written {:.1} MB in {:.0} ranges, written {:.1} MB in {:.0} ranges",
+        copies[0],
+        bytes[0] >> 20,
+        copies[1],
+        bytes[1] >> 20,
+        sent[0] / 1e6,
+        sent[1],
+        sent[2] / 1e6,
+        sent[3],
+    );
+}
+
 /// [`CARD_STATS`], taken; then the copies in the card's memory, their
 /// bytes and their "before" twins' bytes.
 pub(crate) fn card_stats() -> [u64; 10] {
     let mut out = [0u64; 10];
     for (i, stat) in CARD_STATS.iter().enumerate() {
         out[i] = stat.swap(0, Ordering::Relaxed);
+    }
+    for (taken, split) in CARD_SPLIT_TAKEN.iter().zip(&CARD_SPLIT) {
+        taken.store(split.swap(0, Ordering::Relaxed), Ordering::Relaxed);
     }
     out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|w| w.strong_count() > 0).count() as u64;
     out[8] = CARD_BYTES[0].load(Ordering::Relaxed)
