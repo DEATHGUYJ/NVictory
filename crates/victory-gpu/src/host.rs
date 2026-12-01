@@ -1640,6 +1640,27 @@ fn say_separation_switches() {
     }
 }
 
+/// Whether the runtime's background shader work is switched off
+/// (`VICTORY_D3D12_BACKGROUND=0` off, `=1` on; unset: off on a CPU of fewer
+/// than 16 hardware threads, on from 16).
+///
+/// An experiment upstream: while those threads ran, the same shot took
+/// 1,000-1,200 ms a frame, and 830-950 ms from the moment they stopped (run
+/// 54). Whether the card is slower with the shaders it then keeps was not
+/// known. On an RTX 3080 with a Ryzen 5 5600T (12 threads) the threads
+/// recompiled library-loaded pipelines on 1.0-1.4 cores every run, preloaded
+/// or not; switched off (three runs each, the prologue's cutscene,
+/// 2026-12-01): the card's time a frame 24.7-25.1 against 24.8-25.5 ms, the
+/// frame rate the same (24.4 against 24.5), the process 7.9-8.05 cores
+/// against 8.8-9.25. A core freed on a CPU that is full, and nothing lost.
+fn background_work_off() -> bool {
+    match std::env::var("VICTORY_D3D12_BACKGROUND").ok().as_deref().map(str::trim) {
+        Some("0") => true,
+        Some("1") => false,
+        _ => std::thread::available_parallelism().is_ok_and(|n| n.get() < 16),
+    }
+}
+
 fn create() -> anyhow::Result<Host> {
     crate::drvwatch::start();
     // SAFETY: plain D3D12 object creation with valid descriptions.
@@ -1730,15 +1751,11 @@ fn create() -> anyhow::Result<Host> {
         // run drew a white-painted material black with the pipelines `victory
         // warm` had compiled (launcher run rel4, 2026-11-27).
         crate::pipeline::samplers::prime(&device);
-        // `VICTORY_D3D12_BACKGROUND=0`: the runtime's background work (the
-        // driver compiling shaders again on the "D3D Background Thread"s,
-        // for minutes after pipelines were made or loaded) is switched off.
-        // An experiment: while those threads ran, the same shot took
-        // 1,000-1,200 ms a frame, and 830-950 ms from the moment they
-        // stopped (run 54, 08:32:01 to 08:32:06). Left as it is by default:
-        // whether the card is slower with the shaders it then keeps is not
-        // known.
-        if std::env::var_os("VICTORY_D3D12_BACKGROUND").is_some_and(|v| v == "0")
+        // The runtime's background work (the driver compiling shaders again
+        // on the "D3D Background Thread"s, for minutes after pipelines were
+        // made or loaded) is switched off on CPUs of fewer than 16 hardware
+        // threads ([`background_work_off`]).
+        if background_work_off()
             && let Ok(device6) = device.cast::<ID3D12Device6>()
         {
             let set = device6.SetBackgroundProcessingMode(
@@ -1747,7 +1764,7 @@ fn create() -> anyhow::Result<Host> {
                 None,
                 None,
             );
-            tracing::info!(ok = set.is_ok(), "the host's background shader work is switched off (VICTORY_D3D12_BACKGROUND=0)");
+            tracing::info!(ok = set.is_ok(), "the host's background shader work is switched off (VICTORY_D3D12_BACKGROUND: =1 leaves it on)");
         }
         // `VICTORY_DRIVER_CACHE=0`: the driver's own shader cache (and the
         // runtime's, for a driver without one) is not used by this run, so a
