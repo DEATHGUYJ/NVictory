@@ -56,6 +56,11 @@ not come back.
 - The launcher prepares each submission while the one before it is sent by a thread of its own
   (`VICTORY_SUBMIT_SPLIT=1`, from Biskwit/VIctory-reloaded): the submitting thread was what held the frame.
   Measured here: 24.8 against 23.9 frames a second idle in the world, 25.9 against 25.3 in the cutscene.
+- The threads a frame waits for (the submitting thread, the list translators, the refresh helpers) run
+  at least at the game's own top working priority, read from the thread census every five seconds
+  (`VICTORY_FOLLOW_TITLE_PRIORITY=0` turns it off). The game ran 14 threads at +2 above ours at +1 and
+  preempted them. Measured here: 25.35 against 24.45 frames a second idle in the world, frames over 50 ms
+  15 % against 23 %; the cutscene 26.2 against 25.9.
 - The list translators follow the CPU: half its hardware threads, from 3 to 8 (6 here;
   `VICTORY_THIN_THREADS`). Measured here: 4 beat 8 in the cutscene, and 6 beat 4 both there and idle in
   the world of the first mission (22.6 against 22.2 frames a second, 5-7 % against 9-12 % of frames over

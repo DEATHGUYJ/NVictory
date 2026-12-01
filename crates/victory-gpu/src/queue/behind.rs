@@ -312,6 +312,7 @@ impl<W: Work> Lane<W> {
                 gaps::change(Change::Resume);
                 (state.asked, state.next)
             };
+            crate::cores::keep_following();
             blocked = self.look(limit);
             let mut state = self.lock();
             state.served = state.served.max(asked);

@@ -524,6 +524,7 @@ fn start() {
                         }
                     }
                 };
+                crate::cores::keep_following();
                 crate::timeline::point("recording dequeued", std::sync::Arc::as_ptr(&recording) as u64);
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run())).is_err() {
                     crate::host::fail(format_args!("a thread that translates lists panicked"));

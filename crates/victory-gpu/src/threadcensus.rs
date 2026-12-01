@@ -130,6 +130,24 @@ pub(crate) fn shares(before: &HashMap<u32, u64>, now: &[Seen], seconds: f64, hz:
 
 static LAST: Mutex<Option<(Instant, HashMap<u32, u64>)>> = Mutex::new(None);
 
+/// The highest priority (-2 to 2) at which the title's threads (unnamed: the
+/// title's and the driver's; not time-critical ones, such as audio) used at
+/// least half a core at the last line; `i32::MIN` before the first line or
+/// with none. The threads a frame waits for follow it (`crate::cores`).
+pub(crate) static TITLE_TOP: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(i32::MIN);
+
+/// Of `shares`, the highest priority from -2 to 2 whose unnamed threads used
+/// half a core or more together.
+pub(crate) fn title_top(shares: &[(Seen, f64)]) -> Option<i32> {
+    let mut by = [0.0f64; 5];
+    for (t, s) in shares {
+        if t.name.is_empty() && (-2..=2).contains(&t.priority) {
+            by[(t.priority + 2) as usize] += s;
+        }
+    }
+    (0..5).rev().find(|&i| by[i] >= 0.5).map(|i| i as i32 - 2)
+}
+
 /// The line, on the memory line's thread (`crate::procmem::line`).
 pub(crate) fn line() {
     if !on() {
@@ -149,6 +167,7 @@ pub(crate) fn line() {
         return;
     }
     let shares = shares(&before, &now, seconds, hz);
+    TITLE_TOP.store(title_top(&shares).unwrap_or(i32::MIN), std::sync::atomic::Ordering::Relaxed);
     let mut groups: HashMap<String, (f64, u32)> = HashMap::new();
     for (t, s) in &shares {
         let g = groups.entry(group(&t.name, t.priority)).or_default();
@@ -185,6 +204,21 @@ mod tests {
         assert_eq!(group("", 2), "unnamed p+2");
         assert_eq!(group("", -1), "unnamed p-1");
         assert_eq!(group("7", 0), "7");
+    }
+
+    #[test]
+    fn the_title_top_is_the_highest_priority_with_half_a_core() {
+        let t = |name: &str, priority: i32| Seen { id: 1, name: name.to_owned(), priority, cycles: 0 };
+        let shares = vec![
+            (t("", 2), 0.3),
+            (t("", 2), 0.3),
+            (t("", 15), 0.9),
+            (t("victory-list-0", 1), 0.9),
+            (t("", 0), 0.6),
+        ];
+        assert_eq!(title_top(&shares), Some(2));
+        assert_eq!(title_top(&shares[2..]), Some(0));
+        assert_eq!(title_top(&shares[2..4]), None);
     }
 
     #[test]

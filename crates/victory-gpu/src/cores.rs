@@ -427,6 +427,9 @@ pub(crate) fn keep_submit_core(what: &str) {
     };
     // SAFETY: our own thread.
     unsafe { SetThreadPriority(GetCurrentThread(), prio) };
+    if std::env::var_os("VICTORY_SUBMIT_PRIORITY").is_none() {
+        follow_from_here();
+    }
     let id = SUBMIT_SET.load(std::sync::atomic::Ordering::Acquire);
     if id != 0 {
         let ids = [id];
@@ -484,6 +487,79 @@ pub(crate) fn keep_list_worker(what: &str) {
         let set = unsafe { SetThreadPriority(GetCurrentThread(), priority) } != 0;
         tracing::debug!(what, priority, set, "list translator priority (VICTORY_LIST_PRIORITY)");
     }
+    // Placed on a V-Cache CCD they yield on purpose; given a priority they keep it.
+    if env.is_none() && !placed_now {
+        follow_from_here();
+    }
+}
+
+/// Whether the threads a frame waits for (the submitting thread, the
+/// helpers it shares refreshes with, the list translators) run at least at the title's top working
+/// priority (`crate::threadcensus::TITLE_TOP`): a priority given for them
+/// (`VICTORY_HELPER_PRIORITY`) is the floor; one given for the submitting
+/// thread or the translators alone (`VICTORY_SUBMIT_PRIORITY`,
+/// `VICTORY_LIST_PRIORITY`) is kept as given
+/// (`VICTORY_FOLLOW_TITLE_PRIORITY=0`: their own priorities, as before).
+///
+/// Why: on a Ryzen 5 5600T (12 threads, 9 of them busy) the title ran 14
+/// threads at +2 and the submitting thread, the frame's limit, ran at +1:
+/// preempted by them, and the helpers it waited for too (a tenth of its time
+/// waiting at the end of a spread refresh). Following (RTX 3080, two runs
+/// each; the launcher gives the helpers +1, the title's top is +2): idle in
+/// the world 25.2/25.5 against 24.2/24.7 fps, frames over 50 ms 15 against
+/// 23 %; the cutscene 26.1/26.3 against 25.9/25.9. The submitting thread at
+/// +2 alone gained nothing: the translators and helpers are what it waits for.
+fn follow_title() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FOLLOW_TITLE_PRIORITY").is_none_or(|v| v != "0"))
+}
+
+/// `base`, or the title's top working priority if that is higher (at most
+/// `THREAD_PRIORITY_HIGHEST`) and [`follow_title`] is on.
+fn following(base: i32) -> i32 {
+    let top = crate::threadcensus::TITLE_TOP.load(std::sync::atomic::Ordering::Relaxed);
+    if follow_title() && top != i32::MIN { base.max(top.min(2)) } else { base }
+}
+
+std::thread_local! {
+    /// On a thread that follows the title ([`follow_from_here`]): its own
+    /// priority and the one applied now.
+    static FOLLOWING: std::cell::Cell<Option<(i32, i32)>> = const { std::cell::Cell::new(None) };
+}
+
+/// This thread follows the title's top working priority from here on
+/// ([`keep_following`]), from the priority it has now.
+fn follow_from_here() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+    // SAFETY: our own thread.
+    let own = unsafe { GetThreadPriority(GetCurrentThread()) };
+    if (-2..=2).contains(&own) {
+        FOLLOWING.with(|p| p.set(Some((own, own))));
+    }
+}
+
+/// On a thread that follows the title (the submitting thread, the list
+/// translators), between pieces of work: its priority raised to the title's
+/// top working one, or back ([`following`]); asks the system only when that
+/// changes. Elsewhere nothing.
+pub(crate) fn keep_following() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+    FOLLOWING.with(|p| {
+        let Some((base, applied)) = p.get() else {
+            return;
+        };
+        let want = following(base);
+        if want != applied {
+            // SAFETY: our own thread.
+            unsafe { SetThreadPriority(GetCurrentThread(), want) };
+            p.set(Some((base, want)));
+            tracing::debug!(
+                priority = want,
+                own = base,
+                "a thread's priority follows the title's top working one (VICTORY_FOLLOW_TITLE_PRIORITY)"
+            );
+        }
+    });
 }
 
 /// The priority our own threads that a frame waits for, and those they share
@@ -568,7 +644,7 @@ fn raised_priority(on: bool, number: Option<i32>) -> i32 {
 /// A helper's priority ([`helpers_raised`]). [`Self::keep`] is called before
 /// each piece of work; it asks the system only when the switch has changed.
 pub(crate) struct Priority {
-    applied: Option<bool>,
+    applied: Option<i32>,
 }
 
 impl Priority {
@@ -581,13 +657,18 @@ impl Priority {
     pub(crate) fn keep(&mut self) {
         use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
         let on = helpers_raised();
-        if self.applied == Some(on) {
+        let number = helper_priority();
+        let mut priority = raised_priority(on, number);
+        if on {
+            // A priority given is the floor: the title's top working one above it is followed.
+            priority = following(priority);
+        }
+        if self.applied == Some(priority) {
             return;
         }
-        let priority = raised_priority(on, helper_priority());
         // SAFETY: our own thread.
         unsafe { SetThreadPriority(GetCurrentThread(), priority) };
-        self.applied = Some(on);
+        self.applied = Some(priority);
     }
 }
 
