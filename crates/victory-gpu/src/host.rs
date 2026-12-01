@@ -6304,6 +6304,7 @@ fn late_line(frames: f64) {
     crate::barstat::log(frames);
     crate::port::log(frames);
     crate::port_cbv::log(frames);
+    crate::texback::pool_log(frames);
     crate::picked::log(frames);
     #[cfg(feature = "diagnostics")]
     log_blame(frames);

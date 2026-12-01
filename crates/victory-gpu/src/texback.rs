@@ -99,13 +99,28 @@ impl ReadBackPool {
         Some(self.kept.remove(at))
     }
 
-    fn give(&mut self, raw: RawReadBack, most: u64) -> Option<RawReadBack> {
-        if self.bytes.saturating_add(raw.capacity) > most {
-            return Some(raw);
+    /// Keeps `raw` for the next [`ReadBackPool::take`] of its size; what goes
+    /// to stay under `most` bytes is returned, to be freed. Over the cap the
+    /// buffers kept longest go first (`VICTORY_READBACK_POOL_LRU=0`: the one
+    /// given back goes, as before). Turning the given one away let the pool
+    /// fill with sizes nobody asked for any more and stay full: in the
+    /// prologue's cutscene on an RTX 3080, after the first scenes, every one
+    /// of ~20 read-backs a frame was made anew, with the kernel's allocation
+    /// and mapping, on the translating thread, and freed again.
+    fn give(&mut self, raw: RawReadBack, most: u64) -> Vec<RawReadBack> {
+        if raw.capacity > most || !lru() && self.bytes.saturating_add(raw.capacity) > most {
+            return vec![raw];
         }
+        let mut out = Vec::new();
+        while self.bytes.saturating_add(raw.capacity) > most && !self.kept.is_empty() {
+            let old = self.kept.remove(0);
+            self.bytes -= old.capacity;
+            out.push(old);
+        }
+        self.low = self.low.min(self.bytes);
         self.bytes += raw.capacity;
         self.kept.push(raw);
-        None
+        out
     }
 
     fn trim_window(&mut self) -> Vec<RawReadBack> {
@@ -129,6 +144,12 @@ impl ReadBackPool {
 }
 
 static READBACK_POOL: Mutex<ReadBackPool> = Mutex::new(ReadBackPool::new());
+
+/// [`ReadBackPool::give`]'s rule over the cap: the oldest go.
+fn lru() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_READBACK_POOL_LRU").is_none_or(|v| v != "0"))
+}
 static POOL_HITS: AtomicU64 = AtomicU64::new(0);
 static POOL_MADE: AtomicU64 = AtomicU64::new(0);
 
@@ -136,10 +157,42 @@ fn bucket_capacity(size: u64) -> Option<u64> {
     size.max(POOL_MIN).checked_next_power_of_two()
 }
 
+/// Since the last frame-rate line: read-back buffers given from the pool,
+/// made anew (on the calling thread, which waits for the kernel), and given
+/// back to the pool but turned away (over its cap): freed.
+static POOL_LINE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// For the frame-rate line.
+pub(crate) fn pool_log(frames: f64) {
+    let hits = POOL_HITS.load(Ordering::Relaxed);
+    let made = POOL_MADE.load(Ordering::Relaxed);
+    let (h0, m0) = (POOL_LINE[0].swap(hits, Ordering::Relaxed), POOL_LINE[1].swap(made, Ordering::Relaxed));
+    let rejected = POOL_LINE[2].swap(0, Ordering::Relaxed);
+    let (h, m) = (hits.saturating_sub(h0) as f64 / frames, made.saturating_sub(m0) as f64 / frames);
+    if h + m > 0.0 {
+        tracing::info!(
+            "read-back buffers per frame: {h:.1} from the pool, {m:.1} made anew, {:.1} freed over the pool's cap",
+            rejected as f64 / frames
+        );
+    }
+}
+
+/// Under host memory pressure the pool keeps [`POOL_CAP_LIMITED`], not
+/// nothing (`VICTORY_READBACK_POOL_PRESSURED=0`: nothing, as before). The
+/// read-backs a frame takes are taken again the next frame: with none kept,
+/// the same ~20 buffers a frame (the ocean's height and displacement maps
+/// among them) were made with the kernel's allocation and mapping on the
+/// translating thread and freed again, for no memory saved, once the PC's
+/// free memory had dipped under 3 GB (prologue's cutscene, RTX 3080, 32 GB).
+fn keep_under_pressure() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_READBACK_POOL_PRESSURED").is_none_or(|v| v != "0"))
+}
+
 fn pool_cap(pooled: bool, pressured: bool, limited_ram: bool) -> u64 {
-    if !pooled || pressured {
+    if !pooled || pressured && !keep_under_pressure() {
         0
-    } else if limited_ram {
+    } else if pressured || limited_ram {
         POOL_CAP_LIMITED
     } else {
         POOL_CAP
@@ -199,7 +252,7 @@ pub(crate) fn take_read_back(host: &crate::host::Host, size: u64) -> Option<Read
     let pooled = readback_pool();
     let capacity = if pooled { bucket_capacity(size)? } else { size.max(1) };
     if pooled
-        && !crate::residency::pressured()
+        && (!crate::residency::pressured() || keep_under_pressure())
         && let Some(raw) = READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner()).take(capacity)
     {
         POOL_HITS.fetch_add(1, Ordering::Relaxed);
@@ -224,9 +277,9 @@ fn give_read_back(raw: RawReadBack) {
         crate::residency::limited_host_ram(),
     );
     let mut freed = Vec::new();
-    if let Some(rejected) = READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner()).give(raw, most) {
-        freed.push(rejected);
-    }
+    let gone = READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner()).give(raw, most);
+    POOL_LINE[2].fetch_add(gone.len() as u64, Ordering::Relaxed);
+    freed.extend(gone);
     if crate::host::allocator_trim().is_some() {
         static LAST: AtomicU64 = AtomicU64::new(0);
         let now = crate::host::now_ms();
@@ -676,7 +729,8 @@ mod tests {
 
         assert_eq!(pool_cap(true, false, false), 64 << 20);
         assert_eq!(pool_cap(true, false, true), 32 << 20);
-        assert_eq!(pool_cap(true, true, false), 0);
+        // Under pressure: the limited cap, not none (`keep_under_pressure`).
+        assert_eq!(pool_cap(true, true, false), 32 << 20);
         assert_eq!(pool_cap(false, false, false), 0);
 
         // Scratch <= 4 MiB stays retained across calls; > 4 MiB is released immediately after use.
