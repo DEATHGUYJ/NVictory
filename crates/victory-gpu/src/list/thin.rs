@@ -489,13 +489,17 @@ fn back_list(kind: u32) -> This {
 }
 
 /// Translating threads by default for a PC with `logical` hardware threads:
-/// 8 from 16 on, as before; below that a third of them, at least 3. On a
+/// half of them, at least 3 and at most 8 (8 from 16 on, as before). On a
 /// Ryzen 5 5600T (12) the CPU was full in the cutscene (81% busy, some 10
 /// threads waiting to run) and 8 translators took cores from the title's
-/// threads: with 4, 24.9 against 24.1 fps and 14.4 against 17.9% of frames
-/// over 50 ms (three runs each); with 2, worse than 8.
+/// threads: 4 beat 8 there (24.9 against 24.1 fps, 14.4 against 17.9% of
+/// frames over 50 ms), 2 lost. 6 beat 4 in both places it was measured
+/// (2026-12-01, RTX 3080, two runs each): idle in the world of the first
+/// mission, where the four ran at 66-71% each, 22.6 against 22.2 fps and
+/// 5.0-6.6 against 8.9-12.5% of frames over 50 ms (all six runs of four);
+/// in the cutscene 25.05 against 24.85 fps, 12.5 against 14.9%.
 fn default_threads(logical: usize) -> usize {
-    if logical >= 16 { 8 } else { (logical / 3).max(3) }
+    (logical / 2).clamp(3, 8)
 }
 
 fn start() {
@@ -1693,9 +1697,9 @@ mod tests {
 #[cfg(test)]
 mod default_thread_tests {
     #[test]
-    fn translators_follow_the_cpu_below_sixteen_threads() {
-        assert_eq!(super::default_threads(12), 4);
-        assert_eq!(super::default_threads(8), 3);
+    fn translators_are_half_the_cpus_threads_from_three_to_eight() {
+        assert_eq!(super::default_threads(12), 6);
+        assert_eq!(super::default_threads(8), 4);
         assert_eq!(super::default_threads(4), 3);
         assert_eq!(super::default_threads(16), 8);
         assert_eq!(super::default_threads(32), 8);

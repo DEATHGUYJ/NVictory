@@ -28,13 +28,12 @@ lines to send back; see [docs/testing-and-running.md](docs/testing-and-running.m
 
 ## Where it stands on this PC (2026-12-01)
 
-The prologue's cutscene, Series S profile, DLSS Quality: about 24 frames a second. The frame is limited
-by the CPU, not the card: the process keeps 8-10 of the 12 hardware threads busy (the title's own
-threads, the layer's four list translators, its submitting thread), and the card is 70-77 % busy (about
-26.5 ms of card time a frame since the trustno1 merge, 22-23 before it). The line `threads:` in the log
-says where the CPU time goes, every five seconds. Known open items: the runtime's "D3D Background
-Thread"s recompile library-loaded pipelines on 1-1.5 cores every run, preload or not; and the extra card
-time the merge brought.
+Series S profile, DLSS Quality. The prologue's cutscene: about 25 frames a second. Idle in the world of
+the first mission (a 10-minute run reaches it, the boat on open water): about 22.6, 3,600 draws a frame,
+no frame over 100 ms. The frame is limited by the CPU: the process keeps 8-9 of the 12 hardware threads
+busy (the title's own threads, the layer's six list translators, its submitting thread, which spends 30-35
+ms of each frame preparing), and the card is 70-83 % busy. The line `threads:` in the log says where the
+CPU time goes, every five seconds.
 
 ## What NVictory adds
 
@@ -49,9 +48,10 @@ not come back.
 
 **CPU time, where this 6-core CPU runs short.**
 
-- The list translators follow the CPU: a third of its hardware threads below 16 (4 here, at least 3), 8
-  from 16 on (`VICTORY_THIN_THREADS`). 4 beat 8 here (24.9 against 24.1 frames a second, 14 % against
-  18 % of frames over 50 ms); 2 lost. The launcher's join parts follow the CPU the same way.
+- The list translators follow the CPU: half its hardware threads, from 3 to 8 (6 here;
+  `VICTORY_THIN_THREADS`). Measured here: 4 beat 8 in the cutscene, and 6 beat 4 both there and idle in
+  the world of the first mission (22.6 against 22.2 frames a second, 5-7 % against 9-12 % of frames over
+  50 ms). The launcher's join parts follow the CPU too (a third of its threads below 16).
 - The history of remapped ranges joins its ranges in a map until a heap takes a snapshot, instead of
   compacting the full queue under its lock: 2-44 ms a frame of the lock held went to about 0.3 ms,
   copy-back 13.6 to 7.9 ms a frame (`VICTORY_REMAP_PENDING=0`: upstream's compaction with its backoff).
