@@ -379,9 +379,77 @@ fn format_bytes(fmt: DXGI_FORMAT) -> u64 {
     crate::resource::element(fmt.0 as u32).map_or(12, |(b, _)| b)
 }
 
+/// Whether every shader write into write-combined title memory is copied back
+/// with hardware ray tracing on (`VICTORY_HW_RT_BACK_ALL=1`, as before). Off:
+/// the write-combined rule (`VICTORY_WC_NO_BACK`) leaves them on the card as
+/// without ray tracing, but for what the structure builds here read on the CPU
+/// ([`cpu_reads`]). Why it was all: with writes left on the card the lighting
+/// swapped between two states every frame (trustno1 9a427c14, dxr-1..3), as the
+/// builds read vertices shaders wrote (skinning) stale in title memory.
+pub(crate) fn back_all() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_BACK_ALL").is_some_and(|v| v == "1"))
+}
+
+/// Title memory the structure builds have read on the CPU (vertex and index
+/// buffers, transforms), in 64 KiB blocks: start to end, apart from one
+/// another. Kept for the run (memory freed and used again for something else
+/// is copied back for nothing, never left stale).
+static CPU_READ: RwLock<std::collections::BTreeMap<u64, u64>> = RwLock::new(std::collections::BTreeMap::new());
+
+/// Notes `[addr, addr + len)` as read on the CPU by the builds ([`CPU_READ`]).
+fn note_cpu_read(addr: u64, len: u64) {
+    const BLOCK: u64 = 64 << 10;
+    if len == 0 || back_all() {
+        return;
+    }
+    let (from, to) = (addr & !(BLOCK - 1), addr.saturating_add(len).saturating_add(BLOCK - 1) & !(BLOCK - 1));
+    if covered(&CPU_READ.read().unwrap_or_else(|e| e.into_inner()), from, to) {
+        return;
+    }
+    join_block(&mut CPU_READ.write().unwrap_or_else(|e| e.into_inner()), from, to);
+}
+
+/// Puts `[from, to)` into `map`, with every block that overlaps or touches it
+/// joined into one.
+fn join_block(map: &mut std::collections::BTreeMap<u64, u64>, mut from: u64, mut to: u64) {
+    let touching: Vec<(u64, u64)> = map.range(..=to).rev().take_while(|&(_, &end)| end >= from).map(|(&a, &b)| (a, b)).collect();
+    for (a, b) in touching {
+        map.remove(&a);
+        from = from.min(a);
+        to = to.max(b);
+    }
+    map.insert(from, to);
+}
+
+/// Whether `[from, to)` lies inside one block of `map`.
+fn covered(map: &std::collections::BTreeMap<u64, u64>, from: u64, to: u64) -> bool {
+    map.range(..=from).next_back().is_some_and(|(_, &end)| end >= to)
+}
+
+/// Whether shaders' writes to `[addr, addr + len)` are to come back to title
+/// memory with hardware ray tracing on, though the write-combined rule would
+/// leave them on the card: some of it was read on the CPU by the builds.
+pub(crate) fn cpu_reads(addr: u64, len: u64) -> bool {
+    if !requested() || len == 0 {
+        return false;
+    }
+    let end = addr.saturating_add(len);
+    let map = CPU_READ.read().unwrap_or_else(|e| e.into_inner());
+    map.range(..end).next_back().is_some_and(|(_, &block_end)| block_end > addr)
+}
+
 /// Returns how many contiguous committed, CPU-readable bytes exist starting at
-/// `addr` (capped at `max_bytes`).
+/// `addr` (capped at `max_bytes`), and notes them as read by the builds
+/// ([`note_cpu_read`]): every read of title memory here asks this first.
 fn readable_len(addr: u64, max_bytes: u64) -> u64 {
+    let n = readable_len_of(addr, max_bytes);
+    note_cpu_read(addr, n);
+    n
+}
+
+/// [`readable_len`] without the note.
+fn readable_len_of(addr: u64, max_bytes: u64) -> u64 {
     #[repr(C)]
     #[derive(Default)]
     struct MemBasicInfo {
@@ -4450,6 +4518,17 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn blocks_read_on_the_cpu_join_and_are_found() {
+        let mut map = std::collections::BTreeMap::new();
+        for (from, to) in [(0x10000, 0x20000), (0x40000, 0x50000), (0x20000, 0x30000), (0x30000, 0x40000), (0x90000, 0xa0000)] {
+            super::join_block(&mut map, from, to);
+        }
+        assert_eq!(map.clone().into_iter().collect::<Vec<_>>(), vec![(0x10000, 0x50000), (0x90000, 0xa0000)]);
+        assert!(super::covered(&map, 0x20000, 0x40000));
+        assert!(!super::covered(&map, 0x40000, 0x60000));
+    }
+
     use super::{FAR_BITS, LEASE_MIN, LEASE_SPARE, LeasePool, NAN_BITS, SANITIZE_HLSL, lift_class, sane_position, sane_triangle};
     use super::{Backlog, BlasJob, Budget, Caps, Remap, chunks, remap_lookup, table_entries};
     use std::collections::HashSet;

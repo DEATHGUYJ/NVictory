@@ -4497,7 +4497,9 @@ fn writable_subranges(start: u64, len: u64) -> Option<Vec<(u64, u64)>> {
 ///   see what shaders wrote through title memory.
 fn wc_no_back() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !crate::hwrt::requested() && std::env::var_os("VICTORY_WC_NO_BACK").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        (!crate::hwrt::requested() || !crate::hwrt::back_all()) && std::env::var_os("VICTORY_WC_NO_BACK").is_some_and(|v| v == "1")
+    })
 }
 
 /// With `VICTORY_UNIFIED_BACK`: whether the write-combined size rule takes
@@ -6142,6 +6144,7 @@ impl Shadow {
             || wc_no_back_pc() && self.card.is_none() && !self.mapped && wc_no_back_cutoff().is_some_and(|min| self.len >= min)
             || self.mapped && !self.window)
             && self.write_combined()
+            && !crate::hwrt::cpu_reads(address, len)
         {
             let clamped = len.min(self.left(address));
             list.note_batch_write(address, clamped);
@@ -6195,6 +6198,7 @@ impl Shadow {
             || wc_no_back_pc() && self.card.is_none() && !self.mapped && wc_no_back() && self.len >= wc_no_back_min()
             || self.mapped && !self.window)
             && self.write_combined()
+            && !crate::hwrt::cpu_reads(address, len)
         {
             let clamped = len.min(self.left(address));
             list.note_batch_write(address, clamped);

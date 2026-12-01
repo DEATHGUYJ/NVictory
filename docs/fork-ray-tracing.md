@@ -29,6 +29,26 @@ ecc49d5b and 72f8316a):
   back: <reason>", and every 5 s "ray queries: lifted shaders N, partly N,
   fell back N (software)" and "hardware RT: BLAS live ...".
 
+**Copy-back with it (2026-12-02, RTX 3080, Ryzen 5 5600T, Series S, DLSS Quality).** Hardware ray
+tracing used to turn off the write-combined rule (`VICTORY_WC_NO_BACK`) and copy every shader write
+back to title memory, because with writes left on the card the lighting swapped between two states
+every frame (trustno1 9a427c14): the structure builds read vertices, indices and transforms on the CPU,
+and skinned vertices came back stale. Now the builds note the title memory they read (`hwrt.rs`
+`note_cpu_read`, at `readable_len`, which every such read asks first), and only writes that overlap it
+come back; the rule leaves the rest on the card as without ray tracing. `VICTORY_HW_RT_BACK_ALL=1`
+copies all of it back, as before.
+
+| Two runs each unless one | without ray tracing | hardware RT, all back | hardware RT, narrowed |
+|---|---|---|---|
+| Idle in the world (fps) | 23.8 | 18.6 (one) | 22.2 (one) |
+| Cutscene (fps) | 24.7-25.3 | 16.6-18.3 | 20.1-21.9 |
+| Copying back (ms a frame, world) | 10 | 25 | 13 |
+| Frames over 50 ms (world) | 19 % | 67 % | 26 % |
+
+No flicker either way: 60 screen grabs 50 ms apart at two points of the cutscene, brightness of the
+middle of the picture, no frame-to-frame reversals over 0.5 between camera cuts; the screenshots keep the
+traced light (contact shadows, the room's depth).
+
 `VICTORY_HW_RT_REFIT=0` builds dynamic bottom levels whole every time instead
 of refitting them; `VICTORY_HW_RT_WHY=1` (`=2`: more) logs why a loop is not
 lifted. `VICTORY_HW_RT_LIFT=0` (diagnostic, #3706) keeps all of the
