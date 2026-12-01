@@ -15,8 +15,8 @@ NVictory's own work on top. Everything below this section is that fork's README,
    `victory.exe preload --all <game folder>`, or F1's PRELOAD SHADERS). It builds all ~6,300 pipelines
    into the pipeline library; without it the first runs after an update stall for seconds at a time
    while shaders compile (longest frame 2.9 s before, 0.2 s after).
-3. Play with `scripts\play-nvidia.ps1 -Exe <...>\game_scarlett_master.exe` (the launcher replaced
-   `play-foxhound.ps1` before it is gone). F1 is the settings menu; with a pad that is not a DualSense (a GameSir,
+3. Play with `scripts\play-nvidia.ps1 -Exe <...>\game_scarlett_master.exe` (it replaced
+   `play-foxhound.ps1`). F1 is the settings menu; with a pad that is not a DualSense (a GameSir,
    say), set CONTROLS to GAMEPAD.
 4. Frame generation on the 3080 is AMD's FSR 3 at 2x: fetch AMD's files once with `Get-AMD-FSR.cmd`,
    then in F1 set FRAME GENERATION 2X, FRAME GEN TYPE FSR 3, and the frame-rate cap to 60 (a cap of 30
