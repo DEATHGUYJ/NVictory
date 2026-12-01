@@ -1,11 +1,11 @@
-# NVictory: runs the game for a fixed time through play-foxhound.ps1, then closes it and prints the log lines to send.
+# NVictory: runs the game for a fixed time through play-nvidia.ps1, then closes it and prints the log lines to send.
 #   scripts\test-run.ps1 -Exe 'D:\MyCopy\game_scarlett_master.exe'
 #   scripts\test-run.ps1 -Exe ... -Minutes 30 -Build diag
 #   scripts\test-run.ps1 -Exe ... -More @{VICTORY_JOIN_PARTS='8'}
 # -Minutes  how long to play before closing it (default 5)
 # -Build    release (default, what you play) or diag (slower; counters and captures)
-# -Options   more options for play-foxhound.ps1, e.g. -Options '-SeriesS -Dlss balanced'
-# -More     switches passed through, as play-foxhound.ps1's -More
+# -Options   more options for play-nvidia.ps1, e.g. -Options '-SeriesS -Dlss balanced'
+# -More     switches passed through, as play-nvidia.ps1's -More
 # The launcher writes its log to %LOCALAPPDATA%\victory\logs\victory-nvidia-<date>.log; this script reads the newest.
 # It asks the game window to close first, so the end-of-run lines can print; after 30 seconds it is stopped.
 param(
@@ -17,7 +17,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 if ($Minutes -lt 1) { $Minutes = 1 }
-$play = Join-Path $PSScriptRoot 'play-foxhound.ps1'
+$play = Join-Path $PSScriptRoot 'play-nvidia.ps1'
 $logs = Join-Path $env:LOCALAPPDATA 'victory\logs'
 New-Item -ItemType Directory -Force -Path $logs | Out-Null
 
@@ -51,7 +51,7 @@ $log = Get-ChildItem -Path $logs -Filter 'victory-nvidia-*.log' -ErrorAction Sil
 Write-Host ''
 Write-Host ("Ran {0:N1} minutes." -f ($ended - $started).TotalMinutes)
 if (-not $log -or $log.Length -eq 0) {
-    Write-Host "No log from this run in $logs : the game may not have started. Run play-foxhound.ps1 by hand."
+    Write-Host "No log from this run in $logs : the game may not have started. Run play-nvidia.ps1 by hand."
     exit 1
 }
 Write-Host "Log: $($log.FullName)"
