@@ -320,13 +320,20 @@ fn log() {
         .iter()
         .map(|&(at, b, k)| format!("{at:#x} {} MB {}", mb(b), if k == Kind::Private { "private" } else { "mapped" }))
         .collect();
+    let kinds = {
+        let k = crate::shadow::live_kinds();
+        format!(
+            "windows {}, placed {}, mapped {}, on the card never written {} / written {} (pulled {}), no card side {}",
+            mb(k[0]), mb(k[1]), mb(k[2]), mb(k[3]), mb(k[4]), mb(k[5]), mb(k[6])
+        )
+    };
     tracing::info!(
         n = N.fetch_add(1, Relaxed) + 1,
         "process memory: {} MB private by the system ({} MB in memory), {} MB committed found by address in {} regions \
          ({} ms): at console addresses (the title's own) {} MB private and {} MB mapped ({} sections made, {} MB \
          reserved), at host addresses {} MB private (the layer's heap, stacks, the driver) and {} MB mapped (without the \
          pipeline library's file, {} MB), images {} MB; the PC has {} MB free | held by us, in the process: shader \
-         containers {} ({} MB), translated shaders {} ({} MB host code), host copies of title memory {} ({} MB), XMem \
+         containers {} ({} MB), translated shaders {} ({} MB host code), host copies of title memory {} ({} MB: {kinds}), XMem \
          heap blocks {} ({} MB); the pipeline library file {} MB, last save {} MB, {} MB let go from memory | in the \
          PC's memory shared with the card: staging of textures {} MB, upload buffers held by lists {} ({} MB) | named \
          {} MB, unnamed {} MB of the private bytes; largest at host addresses: {}{heaps} | console addresses by band, private/mapped MB:          below 4 GiB {}/{}, the title's window to 256 GiB {}/{} (most in one allocation: {}), above it {}/{}",

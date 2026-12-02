@@ -5820,6 +5820,44 @@ pub(crate) fn let_go_idle() {
 
 /// Host copies alive and the bytes of title memory they copy (counters only:
 /// the always-on process memory: line, crate::procmem).
+/// For the memory line: the bytes of host copies alive by kind, each copy once: windows
+/// outside buffers, placed (the card reads title memory in place), mapped, then those with a
+/// side in the card's memory never written by shaders, written, of all those pulled by the card
+/// ([`gpu_pull`]), and those with no card side.
+pub(crate) fn live_kinds() -> [u64; 7] {
+    let mut kinds = [0u64; 7];
+    let mut seen = std::collections::HashSet::new();
+    let mut add = |s: &Arc<Shadow>| {
+        if !seen.insert(Arc::as_ptr(s) as usize) {
+            return;
+        }
+        let k = if s.window {
+            0
+        } else if s.place.is_some() {
+            1
+        } else if s.mapped {
+            2
+        } else if let Some(card) = &s.card {
+            if card.pull.is_some() {
+                kinds[5] += s.len;
+            }
+            if s.written() { 4 } else { 3 }
+        } else {
+            6
+        };
+        kinds[k] += s.len;
+    };
+    for entry in buffers_read().map.values() {
+        if let Some(s) = &entry.shadow {
+            add(s);
+        }
+    }
+    for s in LOOSE.read().unwrap_or_else(|e| e.into_inner()).values() {
+        add(s);
+    }
+    kinds
+}
+
 pub(crate) fn live_copies() -> [u64; 2] {
     [LIVE[0].load(Ordering::Relaxed), LIVE[1].load(Ordering::Relaxed)]
 }
