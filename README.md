@@ -46,6 +46,14 @@ four minutes after the prologue's cutscene starts); "cutscene" is the prologue's
 | **World with hardware ray tracing** (F1 HARDWARE RAY TRACING) | 18.6 fps | **24.2 fps** (about +30 %) |
 | **Cutscene with hardware ray tracing** | 18.5 fps | **23.1-23.3 fps** (about +25 %) |
 
+**The Series X profile** (F1 CONSOLE: SERIES X; shown at 2560x1440 from about 1707x960 with DLSS
+Quality) now runs too: it used to stop nine seconds in, its address space full (see
+[Created for this build](#created-for-this-build)). Idle in the world: **23.9 fps**, the card 96 % busy
+(the card is its limit, not the CPU), 28 GB committed and 9.2 GB of video memory at the most. One of
+three Series X runs still stopped two minutes into the prologue with a command list the driver refused
+(`E_INVALIDARG`), an older fault not found yet; the debug layer's run and the next release run did not
+meet it.
+
 Every number is a run of the game, compared with the same build with the change switched off, two or
 three runs a side (run to run the noise is about ±2 %). Gains of separate changes do not simply add up:
 when one limit goes, the next one sets the frame. What limits the frame now: the CPU, nearly full
@@ -66,6 +74,7 @@ or out without a new build.
 | **Ray tracing keeps the cheap copy-back** (`VICTORY_HW_RT_BACK_ALL=1`: off) | With hardware ray tracing every shader write used to be copied back (the lighting flickered otherwise, because the structure builds read vertices on the CPU). Now the builds note what they read, and only that comes back. | Ray tracing on: world 18.6 → 24.2 fps, cutscene 18.5 → 23.2 fps; no flicker in frame-by-frame grabs |
 | **List translators: half the CPU's threads** (`VICTORY_THIN_THREADS`) | 3 to 8 translators by the CPU (6 on 12 threads), where 8 took cores from the title's threads on a 6-core CPU. | 8 → 4: cutscene 24.1 → 24.9 (+3.3 %); 4 → 6: world 22.2 → 22.6, cutscene 24.85 → 25.05 |
 | **Remapped ranges joined in a map** (`VICTORY_REMAP_PENDING=0`: off) | The history of remapped ranges was compacted under its lock; it is now joined as it goes. | Lock held 2-44 ms a frame → about 0.3 ms; copying back 13.6 → 7.9 ms a frame |
+| **A 256 GB address window** | The Series X profile reserves about 120 GB of addresses before asking for a 2.4 GB GPU heap; the layer's window (and the shaders' directory of memory by address) ended at 128 GB, so the heap was refused and the game stopped nine seconds in. Both now reach 256 GB. | Series X starts and plays: world 23.9 fps |
 | **Address placement that does not hang** (`VICTORY_XMEM_PLACE=0`: off) | On this PC the title froze ten seconds in: a reservation in its address window hung in the kernel. Reservations are placed by the layer's own walk of the address map. | The freeze is gone |
 | **Memory pressure judged by the PC's size** (`VICTORY_PRESSURE_GB`) | On 24 GB and more, pressure starts at 2 GB free (was 3, which a 32 GB PC sits near), so one dip no longer held the layer in pressure mode for the rest of a session. | Read-back buffers no longer made and freed ~20 times a frame |
 | **Read-back pool kept under pressure** (`VICTORY_READBACK_POOL_PRESSURED=0`, `VICTORY_READBACK_POOL_LRU=0`) | The pool keeps 32 MB under pressure and lets its oldest buffers go when full. | Less translator time lost to buffer churn |
