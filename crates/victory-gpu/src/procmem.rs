@@ -376,6 +376,9 @@ pub(crate) fn line() {
 }
 
 fn log() {
+    if let Some(line) = crate::shadow::census_line() {
+        tracing::info!("{line}");
+    }
     static N: AtomicU64 = AtomicU64::new(0);
     let (working, private) = process_memory();
     // The walk's time, of the walk the census comes from ([`census`]).

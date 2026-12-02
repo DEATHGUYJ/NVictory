@@ -5880,6 +5880,65 @@ pub(crate) fn live_kinds() -> [u64; 7] {
     kinds
 }
 
+/// `VICTORY_TAKE_CENSUS=1`: the bytes and time of each copy's refreshes, the busiest logged with
+/// the memory line ([`census_line`]): which copies the submitting thread's copying goes to.
+pub(crate) fn census_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TAKE_CENSUS").is_some_and(|v| v == "1"))
+}
+
+/// By copy: its title memory, its kind, refreshes, bytes, microseconds.
+static CENSUS: std::sync::Mutex<Option<std::collections::HashMap<u64, (u64, u64, &'static str, u64, u64, u64)>>> =
+    std::sync::Mutex::new(None);
+
+impl Shadow {
+    fn census_note(&self, bytes: u64, us: u64) {
+        let kind = if self.window {
+            "window"
+        } else if let Some(card) = &self.card {
+            if card.pull.is_some() {
+                "card, pulled"
+            } else if self.written() {
+                "card, written"
+            } else {
+                "card, never written"
+            }
+        } else {
+            "no card side"
+        };
+        let mut census = CENSUS.lock().unwrap_or_else(|e| e.into_inner());
+        let e = census.get_or_insert_with(Default::default).entry(self.id).or_insert((self.start, self.len, kind, 0, 0, 0));
+        e.2 = kind;
+        e.3 += 1;
+        e.4 += bytes;
+        e.5 += us;
+    }
+}
+
+/// The census since the last call: all copies' refreshes, by kind, and the eight busiest by time.
+pub(crate) fn census_line() -> Option<String> {
+    if !census_on() {
+        return None;
+    }
+    let taken = CENSUS.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+    let mut by_kind: std::collections::BTreeMap<&str, (u64, u64, u64)> = Default::default();
+    for e in taken.values() {
+        let k = by_kind.entry(e.2).or_default();
+        k.0 += e.3;
+        k.1 += e.4;
+        k.2 += e.5;
+    }
+    let kinds: Vec<String> = by_kind.iter().map(|(k, v)| format!("{k} {} refreshes {:.1} MB {:.0} ms", v.0, v.1 as f64 / 1e6, v.2 as f64 / 1e3)).collect();
+    let mut top: Vec<_> = taken.into_iter().collect();
+    top.sort_unstable_by_key(|(_, e)| std::cmp::Reverse(e.5));
+    let busiest: Vec<String> = top
+        .iter()
+        .take(8)
+        .map(|(id, e)| format!("#{id} {:#x}+{:.1} MB {}: {} refreshes {:.1} MB {:.0} ms", e.0, e.1 as f64 / 1e6, e.2, e.3, e.4 as f64 / 1e6, e.5 as f64 / 1e3))
+        .collect();
+    Some(format!("refreshes of copies since the last line (VICTORY_TAKE_CENSUS): {} | busiest: {}", kinds.join(", "), busiest.join("; ")))
+}
+
 pub(crate) fn live_copies() -> [u64; 2] {
     [LIVE[0].load(Ordering::Relaxed), LIVE[1].load(Ordering::Relaxed)]
 }
@@ -7268,7 +7327,11 @@ impl Shadow {
     /// since it was last copied (all of it if the memory is not
     /// write-watched). Returns the bytes copied.
     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
+        let census = census_on().then(std::time::Instant::now);
         let n = self.update_ranges(address, len);
+        if let Some(started) = census {
+            self.census_note(n as u64, started.elapsed().as_micros() as u64);
+        }
         #[cfg(feature = "diagnostics")]
         crate::facewatch::looked(self.face_side(), address as u64, len as u64, self.data.cast_const());
         n
