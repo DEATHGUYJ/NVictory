@@ -53,5 +53,18 @@ For a copy that pulls (`Shadow::pull`, set at its making when every run of it op
 
 - Unit tests where pure (page marks, demotion).
 - World and cutscene runs, two a side, screenshots at the same moments, flicker bursts.
-- One run with the upload checker (`upcheck`) on.
-- `VICTORY_GPU_PULL=0` (the default until measured): as before.
+- Not the upload checker (`VICTORY_UPCOPY_CHECK`): it rests on a copy's CPU side holding what
+  its card side holds, which a pulled page's CPU side by design does not.
+- `VICTORY_GPU_PULL=0`: as before (the code's default; the NVIDIA launcher sets 1).
+
+## Measured (2026-12-02, RTX 3080, Ryzen 5 5600T, Series S, DLSS Quality)
+
+| | pull | as before |
+|---|---|---|
+| Idle in the world, fps (three runs each) | 25.3, 25.1, 26.0 | 24.6, 24.5, 24.8 |
+| Frames over 50 ms | 12-14 % | 17-18 % |
+| Cutscene, fps | 25.9 | 25.7, 26.1 |
+
+About 70 MB a frame copied up by the card in about 770 copies; our upload lists' card time 1.9
+against 1.7 ms. Screenshots as before; no flicker in bursts of 60 grabs at two points of the
+cutscene. No page of the hot buffer went back to the CPU's way (its shader writes lie elsewhere).

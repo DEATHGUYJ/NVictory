@@ -141,6 +141,10 @@ $settings = @{
     # RTX 3080, two runs each: idle in the world 24.8 against 23.9 fps, the cutscene 25.9 against 25.3; the sender works
     # some 8 ms a frame. -More @{VICTORY_SUBMIT_SPLIT='0'} turns it off.
     VICTORY_SUBMIT_SPLIT = '1'
+    # Big copies in the card's memory brought up to date by the card itself, from the title's own pages (docs/gpu-pull.md):
+    # one 174 MB buffer was 44 % of all CPU copying. RTX 3080, three runs each idle in the world: 25.5 against 24.6 fps,
+    # frames over 50 ms 13 against 18 %; the cutscene the same. -More @{VICTORY_GPU_PULL='0'} turns it off.
+    VICTORY_GPU_PULL = '1'
     # Shader writes into big write-combined copies stay on the card (-5 ms a frame)
     VICTORY_WC_NO_BACK = '1'; VICTORY_WC_NO_BACK_MIN_KB = '1024'
     # The title's page-mapping copies kept without Windows views (no cutscene freezes at scene cuts)
