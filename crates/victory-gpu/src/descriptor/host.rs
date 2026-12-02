@@ -4712,10 +4712,11 @@ impl HostHeap {
                     let most = LATE[2].fetch_max(frames, Relaxed).max(frames);
                     if n == 1 || n.is_multiple_of(5000) {
                         tracing::info!(
-                            "slots shown after their texture's upload (VICTORY_SHOW_AFTER=1), since the start: {n}, {:.2} frames after they were asked for, the longest {most}; the neutral texture meanwhile in {} (why: {:?}: empty, gone, moved and differs, another size, another texture, unreadable); {} not shown any more by then",
+                            "slots shown after their texture's upload (VICTORY_SHOW_AFTER=1), since the start: {n}, {:.2} frames after they were asked for, the longest {most}; the neutral texture meanwhile in {} (why: {:?}: empty, gone, moved and differs, another size, another texture, unreadable; by where: {:?}: fresh and the same, ahead, in the pass's list, at once in the pass's list); {} not shown any more by then",
                             all as f64 / n as f64,
                             LATE[3].load(Relaxed),
                             NEUTRAL_WHY.iter().map(|w| w.load(Relaxed)).collect::<Vec<_>>(),
+                            SHOW_SITES.iter().map(|w| w.load(Relaxed)).collect::<Vec<_>>(),
                             LATE[4].load(Relaxed)
                         );
                     }
@@ -7738,6 +7739,23 @@ fn keep_checked() -> bool {
 /// Slots shown the neutral texture until their upload ran, by why: the slot showed nothing,
 /// what it showed is gone, a texture of the same description elsewhere whose memory differs, one
 /// of another size, another texture of the same dimension, one no reader of the other can read.
+/// Slots of textures picked by index shown after an upload, by where (`crate::draw`): the host copy
+/// held the bytes already but was made a moment ago, uploaded ahead on the copy queue, uploaded
+/// in the draw's own list.
+pub(crate) static SHOW_SITES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Whether a slot of a texture uploaded in the pass's list (ahead of the submission's draws) shows
+/// it at once when the texture's memory is not fresh (`crate::pool::fresh`: made in the last
+/// second), instead of after the whole submission has run (`VICTORY_SHOW_IN_LIST=1`; off: as
+/// before). Under [`show_after`] alone such a slot showed the neutral texture to every draw of
+/// its frame: three in four of the neutral showings standing in the house (Series X, 181,155 of
+/// 242,315 in five minutes), each a streamed texture blinking grey. The page faults that
+/// [`show_after`] guards against were in textures made that moment, which this leaves as they were.
+pub(crate) fn show_in_list() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHOW_IN_LIST").is_some_and(|v| v == "1"))
+}
+
 static NEUTRAL_WHY: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// Since the start, under `VICTORY_KEEP_SHOWN=checked`: `[0]` moved slots

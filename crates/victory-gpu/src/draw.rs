@@ -4839,6 +4839,7 @@ impl State {
                     // Its bytes are in, or on the way there in a list before.
                     if late && texture.is_some_and(crate::pool::fresh) && !crate::texture::ahead::there(resource) {
                         if let (Some(handle), Some(key)) = (heap.handle(index), upload_key) {
+                            crate::descriptor::host::SHOW_SITES[0].fetch_add(1, Ordering::Relaxed);
                             shown(1, || host.texture_slot_show_after(list, index, handle, key));
                         }
                     } else {
@@ -4873,6 +4874,7 @@ impl State {
                 let (Taken::New(job) | Taken::Known(job)) = ahead;
                 rest(3, || {
                     if let (Some(handle), Some(key)) = (heap.handle(index), upload_key) {
+                        crate::descriptor::host::SHOW_SITES[1].fetch_add(1, Ordering::Relaxed);
                         host.texture_slot_show_ahead(job, index, handle, key);
                     }
                     if let Taken::New(job) = ahead {
@@ -4914,7 +4916,16 @@ impl State {
                 shown(2, || host.texture_slot_flip(list, index, handle, key));
             }
             if late && let (Some(handle), Some(key)) = (heap.handle(index), upload_key) {
-                shown(1, || host.texture_slot_show_after(list, index, handle, key));
+                if crate::descriptor::host::show_in_list() && !texture.is_some_and(crate::pool::fresh) {
+                    // Its upload is in the pass's list, ahead of the draws of this submission, into
+                    // a texture whose memory has stood for a second or more: shown now, not after
+                    // the whole submission has run (when the frame's draws had read the neutral one).
+                    crate::descriptor::host::SHOW_SITES[3].fetch_add(1, Ordering::Relaxed);
+                    at_once(false);
+                } else {
+                    crate::descriptor::host::SHOW_SITES[2].fetch_add(1, Ordering::Relaxed);
+                    shown(1, || host.texture_slot_show_after(list, index, handle, key));
+                }
             }
             #[cfg(feature = "diagnostics")]
             if crate::book::on()

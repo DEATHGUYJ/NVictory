@@ -157,6 +157,11 @@ $settings = @{
     # ProjectLeonida/mandy #3052; here also under copies of ours no shader writes). Series X in the house, RTX 3080:
     # 0.6 GB less in memory after 5 minutes, fps the same within noise. '0' in -More: off.
     VICTORY_ZERO_FILL = '2'
+    # A slot whose texture is uploaded in the pass's list, ahead of the frame's draws, shows it at once when the
+    # texture is not one made a moment ago (VICTORY_SHOW_IN_LIST=1). Before, every such slot showed the grey stand-in to
+    # all draws of its frame: about 640 streamed textures a second blinking grey in the house (Series X). Grey stand-ins
+    # 251,419 -> 61,226 in five minutes; no device loss in three runs; picture the same. '0' in -More: as before.
+    VICTORY_SHOW_IN_LIST = '1'
     # Shader writes into big write-combined copies stay on the card (-5 ms a frame)
     VICTORY_WC_NO_BACK = '1'; VICTORY_WC_NO_BACK_MIN_KB = '1024'
     # The title's page-mapping copies kept without Windows views (no cutscene freezes at scene cuts)
