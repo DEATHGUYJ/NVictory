@@ -6312,6 +6312,15 @@ impl Shadow {
             if len == 0 {
                 return;
             }
+            // Pieces left on the card are shader-written too: never pulled over. (Not the
+            // GPU-read-only ones, which shaders cannot write.)
+            if self.card.as_ref().is_some_and(|c| c.pull.is_some()) {
+                for (a, b, class) in class_pieces(address, len) {
+                    if class != mem_class::GPU_READONLY {
+                        self.pull_written(a as usize, (b - a) as usize);
+                    }
+                }
+            }
             self.written.store(true, Ordering::Relaxed);
             let wc_left = if wc_pieces_any() {
                 wc_no_back() && self.len >= wc_no_back_min() || self.mapped && !self.window
@@ -6322,7 +6331,6 @@ impl Shadow {
             for (a, b) in unified_pieces(address, len, false, wc_left, Some(self)) {
                 #[cfg(feature = "diagnostics")]
                 crate::host::wide_write(a, b - a, pipeline);
-                self.pull_written(a as usize, (b - a) as usize);
                 list.defer_gpu_write(self, a as usize, (b - a) as usize);
             }
             return;

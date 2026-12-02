@@ -65,6 +65,9 @@ not come back.
   the title's own pages (`VICTORY_GPU_PULL=1` in the launcher; `docs/gpu-pull.md`): a 174 MB buffer
   the game rewrites every frame was 44 % of all CPU copying. Measured here: 25.5 against 24.6 frames a
   second idle in the world, frames over 50 ms 13 % against 18 %.
+- What shaders write in the write-combined part of a big mixed copy stays on the card instead of being
+  copied back to title memory (`VICTORY_UNIFIED_BACK` without `wc` and `gpu-ro`, `VICTORY_WC_PIECES=1`, in
+  the launcher). Measured here: 26.8 against 25.2 frames a second idle in the world; the cutscene the same.
 - The list translators follow the CPU: half its hardware threads, from 3 to 8 (6 here;
   `VICTORY_THIN_THREADS`). Measured here: 4 beat 8 in the cutscene, and 6 beat 4 both there and idle in
   the world of the first mission (22.6 against 22.2 frames a second, 5-7 % against 9-12 % of frames over

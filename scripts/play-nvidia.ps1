@@ -145,6 +145,11 @@ $settings = @{
     # one 174 MB buffer was 44 % of all CPU copying. RTX 3080, three runs each idle in the world: 25.5 against 24.6 fps,
     # frames over 50 ms 13 against 18 %; the cutscene the same. -More @{VICTORY_GPU_PULL='0'} turns it off.
     VICTORY_GPU_PULL = '1'
+    # What shaders write in the write-combined part of a big mixed copy stays on the card, not copied back (the
+    # gpu-ro class needs no copy-back either; small copies under 1 MB, which hold what the title reads back, still are).
+    # RTX 3080 idle in the world: 26.3/27.3 against 25.7/25.0/24.9 fps, copying back 9.4-10.2 against 13.5-13.9 ms;
+    # the cutscene the same (30.2/29.8 against 30.1/29.1). -More @{VICTORY_UNIFIED_BACK=''; VICTORY_WC_PIECES='0'}: off.
+    VICTORY_UNIFIED_BACK = 'unknown,coherent,noncoherent,cpu-only'; VICTORY_WC_PIECES = '1'
     # Shader writes into big write-combined copies stay on the card (-5 ms a frame)
     VICTORY_WC_NO_BACK = '1'; VICTORY_WC_NO_BACK_MIN_KB = '1024'
     # The title's page-mapping copies kept without Windows views (no cutscene freezes at scene cuts)
