@@ -162,6 +162,11 @@ $settings = @{
     # all draws of its frame: about 640 streamed textures a second blinking grey in the house (Series X). Grey stand-ins
     # 251,419 -> 61,226 in five minutes; no device loss in three runs; picture the same. '0' in -More: as before.
     VICTORY_SHOW_IN_LIST = '1'
+    # An entry of a table not made afresh, read again in a list for the same reader with nothing changed in the list
+    # since, is left as it is (VICTORY_TABLE_SAME=1, in the tree since 2026-11-28, never on). Series X in the house:
+    # translation 220/225 against 271 ms a frame (all threads), list threads 3.4 against 3.7 cores, fps 19.5/18.7
+    # against 18.0; picture the same. '0' in -More: as before.
+    VICTORY_TABLE_SAME = '1'
     # Shader writes into big write-combined copies stay on the card (-5 ms a frame)
     VICTORY_WC_NO_BACK = '1'; VICTORY_WC_NO_BACK_MIN_KB = '1024'
     # The title's page-mapping copies kept without Windows views (no cutscene freezes at scene cuts)
