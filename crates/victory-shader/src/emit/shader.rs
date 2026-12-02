@@ -110,8 +110,10 @@ pub fn program_key(container: &[u8]) -> u32 {
         .fold(0x811C_9DC5u32, |h, &b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193))
 }
 
-/// Entries of the [`SLOT_MEMORY`] directory: title addresses below 128 GiB.
-pub const MEMORY_PAGES: u32 = 1 << 21;
+/// Entries of the [`SLOT_MEMORY`] directory: title addresses below 256 GiB. (128 GiB until
+/// 2026-12-02: the Series X profile reserves ~120 GiB of addresses in [4 GiB, 128 GiB) before
+/// its 2.4 GB request, which found no room, and it stopped at its breakpoint.)
+pub const MEMORY_PAGES: u32 = 1 << 22;
 /// In a directory entry's first dword: shaders do not store there by address
 /// (a title buffer the structure builder has not been given to write).
 pub const MEMORY_READ_ONLY: u32 = 1 << 31;

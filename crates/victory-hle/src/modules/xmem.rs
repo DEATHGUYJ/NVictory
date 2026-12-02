@@ -142,11 +142,15 @@ const ALIGN_2M: u64 = 0x40;
 /// The host's write watching (not in windows-sys' memory module).
 const MEM_WRITE_WATCH: u32 = 0x20_0000;
 /// The last address bit the GPU's by-address directory reaches
-/// (`victory_shader::emit::MEMORY_PAGES` = 2^21 pages of 64 KiB = 128 GiB).
+/// (`victory_shader::emit::MEMORY_PAGES` = 2^22 pages of 64 KiB = 256 GiB).
 /// Title memory above it is read as 0 by shaders that reach it by address
 /// (page 0x1fffff, "pages that had no copy"); placed there it loses vehicle
 /// panels and faces (#218). Kept here: this crate does not depend on the shader crate.
-const TITLE_TOP_BITS: u32 = 37;
+/// 37 (128 GiB) until 2026-12-02: the Series X profile filled that window (two 24 GB reservations,
+/// a 6.5 GB heap and some 16,000 smaller ones, ~120 GB of addresses, ~17 GB committed) and its next
+/// 2.4 GB reservation was refused (largest gap 2,120 MB): the title stopped at its breakpoint
+/// (+0x5eb1fcc) nine seconds in.
+const TITLE_TOP_BITS: u32 = 38;
 
 /// Address space kept free for the title in [4 GiB, 2^37) from the start
 /// (`VICTORY_TITLE_SPARE_MB`, 8,192 by default, 0: none). On some PCs the

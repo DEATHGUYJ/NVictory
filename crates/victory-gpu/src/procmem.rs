@@ -94,8 +94,8 @@ pub(crate) struct Census {
 }
 
 /// Bands of console addresses: below 4 GiB, the title's window of
-/// `XMemVirtualAlloc` (4 GiB to 128 GiB), and above it up to 1 TiB.
-const BANDS: [usize; 2] = [1 << 32, 1 << 37];
+/// `XMemVirtualAlloc` (4 GiB to 256 GiB), and above it up to 1 TiB.
+const BANDS: [usize; 2] = [1 << 32, 1 << 38];
 
 fn band(at: usize) -> usize {
     BANDS.iter().filter(|&&b| at >= b).count()
@@ -328,7 +328,7 @@ fn log() {
          containers {} ({} MB), translated shaders {} ({} MB host code), host copies of title memory {} ({} MB), XMem \
          heap blocks {} ({} MB); the pipeline library file {} MB, last save {} MB, {} MB let go from memory | in the \
          PC's memory shared with the card: staging of textures {} MB, upload buffers held by lists {} ({} MB) | named \
-         {} MB, unnamed {} MB of the private bytes; largest at host addresses: {}{heaps} | console addresses by band, private/mapped MB:          below 4 GiB {}/{}, the title's window to 128 GiB {}/{} (most in one allocation: {}), above it {}/{}",
+         {} MB, unnamed {} MB of the private bytes; largest at host addresses: {}{heaps} | console addresses by band, private/mapped MB:          below 4 GiB {}/{}, the title's window to 256 GiB {}/{} (most in one allocation: {}), above it {}/{}",
         mb(private),
         mb(working),
         mb(seen),
