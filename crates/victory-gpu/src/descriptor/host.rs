@@ -4437,8 +4437,20 @@ impl HostHeap {
             // (As `mirror`.)
             let stale = self.note_buffer(index, Some(&view), true);
             let old = view_at(shown as u32, (shown >> 32) as u32);
-            let kept = old.is_some_and(|old| kept_meanwhile(&old, &view));
+            let kept = old.as_ref().is_some_and(|old| kept_meanwhile(old, &view));
             if shown == 0 || !kept {
+                // Why the neutral texture ([`NEUTRAL_WHY`]).
+                let why = match &old {
+                    _ if shown == 0 => 0,
+                    None => 1,
+                    Some(old) => match kin(old, &view) {
+                        Kin::Moved => 2,
+                        Kin::Sized => 3,
+                        Kin::Other => 4,
+                        Kin::Same | Kin::None => 5,
+                    },
+                };
+                NEUTRAL_WHY[why].fetch_add(1, Relaxed);
                 #[cfg(feature = "diagnostics")]
                 note_before(index, shown, "neutral");
                 self.quick_is(index, 0);
@@ -4700,9 +4712,10 @@ impl HostHeap {
                     let most = LATE[2].fetch_max(frames, Relaxed).max(frames);
                     if n == 1 || n.is_multiple_of(5000) {
                         tracing::info!(
-                            "slots shown after their texture's upload (VICTORY_SHOW_AFTER=1), since the start: {n}, {:.2} frames after they were asked for, the longest {most}; the neutral texture meanwhile in {}; {} not shown any more by then",
+                            "slots shown after their texture's upload (VICTORY_SHOW_AFTER=1), since the start: {n}, {:.2} frames after they were asked for, the longest {most}; the neutral texture meanwhile in {} (why: {:?}: empty, gone, moved and differs, another size, another texture, unreadable); {} not shown any more by then",
                             all as f64 / n as f64,
                             LATE[3].load(Relaxed),
+                            NEUTRAL_WHY.iter().map(|w| w.load(Relaxed)).collect::<Vec<_>>(),
                             LATE[4].load(Relaxed)
                         );
                     }
@@ -6208,7 +6221,7 @@ impl HostHeap {
                     return Some((view, already_tabled));
                 }
                 let old = view_at(shown as u32, (shown >> 32) as u32);
-                let kept = old.is_some_and(|old| kept_meanwhile(&old, &view));
+                let kept = old.as_ref().is_some_and(|old| kept_meanwhile(old, &view));
                 if shown == 0 || !kept {
                     #[cfg(feature = "diagnostics")]
                     note_before(index, shown, "neutral, new texture");
@@ -7721,6 +7734,11 @@ fn keep_checked() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_KEEP_SHOWN").map_or(true, |v| v.trim() == "checked"))
 }
+
+/// Slots shown the neutral texture until their upload ran, by why: the slot showed nothing,
+/// what it showed is gone, a texture of the same description elsewhere whose memory differs, one
+/// of another size, another texture of the same dimension, one no reader of the other can read.
+static NEUTRAL_WHY: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// Since the start, under `VICTORY_KEEP_SHOWN=checked`: `[0]` moved slots
 /// whose memories began and ended alike (kept), `[1]` moved slots whose

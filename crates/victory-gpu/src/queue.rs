@@ -1316,6 +1316,7 @@ extern "system" fn present(
         release_at_present(this);
     }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    crate::list::first_world_frame();
     #[cfg(windows)]
     crate::texture::ahead::presented();
     #[cfg(all(windows, feature = "diagnostics"))]

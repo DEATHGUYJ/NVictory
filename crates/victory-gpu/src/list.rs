@@ -3042,6 +3042,7 @@ mod state {
 
 fn count_draw() {
     DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    FRAME_DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     DRAWS_EVER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
@@ -3178,6 +3179,19 @@ extern "system" fn dispatch(_: This) {
     count_dispatch();
 }
 static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Draws since the last present ([`first_world_frame`]).
+static FRAME_DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// At a present: logs once the first frame of 1,000 draws or more ("the first world frame"),
+/// which ends a load to the frame.
+pub(crate) fn first_world_frame() {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    static DONE: AtomicBool = AtomicBool::new(false);
+    let draws = FRAME_DRAWS.swap(0, Relaxed);
+    if draws >= 1000 && !DONE.swap(true, Relaxed) {
+        tracing::info!(draws, "the first world frame (1,000 draws or more)");
+    }
+}
 static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Draws (any kind, mesh and indirect included) and compute dispatches

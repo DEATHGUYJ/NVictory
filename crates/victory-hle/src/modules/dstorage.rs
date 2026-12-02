@@ -1504,6 +1504,7 @@ impl Lanes {
                 "dstorage: last {:.1} s",
                 elapsed.as_secs_f64()
             );
+            tracing::info!("dstorage: by archive in the last {:.1} s: {}", elapsed.as_secs_f64(), by_file_line());
             self.done = Default::default();
             self.bcpack = Default::default();
             self.since = None;
@@ -2233,6 +2234,24 @@ fn queue(this: QueueRef, command: Command) {
 /// The title's submit, where its page lists become valid ([`half_submits`]):
 /// the pages are mapped just before, also those under addresses without a
 /// list (memory only the CPU sees).
+/// Logs each second in which the title submitted 1,000 requests or more ("dstorage: a busy
+/// second"): when a load starts and how long it lasts, to the second.
+fn burst_second(commands: usize) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static SECOND: AtomicU64 = AtomicU64::new(0);
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    static STARTED: OnceLock<std::time::Instant> = OnceLock::new();
+    let now = STARTED.get_or_init(std::time::Instant::now).elapsed().as_secs();
+    let was = SECOND.swap(now, Relaxed);
+    if was != now {
+        let count = COUNT.swap(0, Relaxed);
+        if count >= 1000 {
+            tracing::info!(second = was, requests = count, "dstorage: a busy second");
+        }
+    }
+    COUNT.fetch_add(commands as u64, Relaxed);
+}
+
 extern "system" fn submit(this: QueueRef) {
     let _called = victory_gpu::timeline::span("the title's DirectStorage Submit");
     // SAFETY: as above.
@@ -2243,6 +2262,7 @@ extern "system" fn submit(this: QueueRef) {
     let mut lanes = scheduler.lock();
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
     tracing::debug!(commands = pending, "dstorage: submit");
+    burst_second(pending);
     lanes.submit(id, false);
     scheduler.work.notify_all();
 }
@@ -2539,9 +2559,31 @@ fn read_source(request: &Request) -> Result<Held, HRESULT> {
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
         return Ok(Held::Borrowed(bytes));
     }
+    note_by_file(source_path(request), size);
     let mut bytes = Scratch::zeroed(size);
     read_into_owned(request, &mut bytes.bytes)?;
     Ok(Held::Scratch(bytes))
+}
+
+/// Reads and bytes by archive since the last summary ([`by_file_line`]).
+static BY_FILE: std::sync::Mutex<Vec<(String, u64, u64)>> = std::sync::Mutex::new(Vec::new());
+
+fn note_by_file(path: &str, size: usize) {
+    let mut by = BY_FILE.lock().unwrap_or_else(|e| e.into_inner());
+    match by.iter_mut().find(|e| e.0 == path) {
+        Some(e) => {
+            e.1 += 1;
+            e.2 += size as u64;
+        }
+        None => by.push((path.to_owned(), 1, size as u64)),
+    }
+}
+
+/// The summary's reads by archive (compressed bytes read), busiest first; cleared.
+fn by_file_line() -> String {
+    let mut by = std::mem::take(&mut *BY_FILE.lock().unwrap_or_else(|e| e.into_inner()));
+    by.sort_unstable_by_key(|e| std::cmp::Reverse(e.2));
+    by.iter().take(5).map(|e| format!("{} {} reads {:.1} MB", e.0.rsplit(['\\', '/']).next().unwrap_or(&e.0), e.1, e.2 as f64 / 1e6)).collect::<Vec<_>>().join(", ")
 }
 
 /// A request's source bytes: the title's own memory, or a buffer.
