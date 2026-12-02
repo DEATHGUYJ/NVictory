@@ -45,6 +45,15 @@ copies all of it back, as before.
 | Copying back (ms a frame, world) | 10 | 25 | 13 |
 | Frames over 50 ms (world) | 19 % | 67 % | 26 % |
 
+**The memory-class rule too (2026-12-02).** `VICTORY_UNIFIED_BACK` (the launcher leaves the
+write-combined part of big mixed copies on the card) was not used with hardware ray tracing for the same
+reason; now it is, with what the builds read on the CPU copied back (`unified_pieces`,
+`hwrt::cpu_reads`). With ray tracing on: idle in the world 24.2 against 23.5 fps (copying back 11.2
+against 15.3 ms); the cutscene 23.1-23.3 against 18.5 with everything copied back
+(`VICTORY_HW_RT_BACK_ALL=1`), copying back 7.0 against 23.9 ms. Blinks (a grab darker or lighter than
+both its neighbours): 1 in 520 grabs against 0 in 400 as before; the flicker this rule once made was
+28-62 in 1,000 frames.
+
 No flicker either way: 60 screen grabs 50 ms apart at two points of the cutscene, brightness of the
 middle of the picture, no frame-to-frame reversals over 0.5 between camera cuts; the screenshots keep the
 traced light (contact shadows, the room's depth).

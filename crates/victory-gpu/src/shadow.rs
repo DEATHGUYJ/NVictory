@@ -4208,10 +4208,13 @@ static CLASS_BYTES: [[AtomicU64; mem_class::COUNT]; 3] =
 fn unified_back() -> Option<[bool; mem_class::COUNT]> {
     static KEEP: std::sync::OnceLock<Option<[bool; mem_class::COUNT]>> = std::sync::OnceLock::new();
     *KEEP.get_or_init(|| {
-        // Hardware ray tracing: every shader write is copied back. With
+        // Hardware ray tracing: every shader write was copied back. With
         // writes left on the card, DXR lighting swapped between two states
-        // every frame (dxr-1..3, 28-62 blinks per 1000 frames; 14 without).
-        if crate::hwrt::requested() {
+        // every frame (dxr-1..3, 28-62 blinks per 1000 frames; 14 without):
+        // the structure builds read vertices on the CPU. Now only what they
+        // read is copied back ([`unified_pieces`], `crate::hwrt::cpu_reads`),
+        // unless `VICTORY_HW_RT_BACK_ALL=1`.
+        if crate::hwrt::requested() && crate::hwrt::back_all() {
             if std::env::var_os("VICTORY_UNIFIED_BACK").is_some() {
                 tracing::info!("VICTORY_UNIFIED_BACK: not used with hardware ray tracing (VICTORY_HW_RT=1)");
             }
@@ -4259,7 +4262,10 @@ fn unified_pieces(address: u64, len: u64, left: bool, wc_left: bool, owner: Opti
     let mut out = Vec::with_capacity(pieces.len());
     for (a, b, c) in pieces {
         CLASS_BYTES[0][c].fetch_add(b - a, Ordering::Relaxed);
-        let left_here = left || !keep.is_none_or(|k| k[c]) || wc_left && c == mem_class::WRITE_COMBINED;
+        let left_here = left
+            || (!keep.is_none_or(|k| k[c]) || wc_left && c == mem_class::WRITE_COMBINED)
+                // What the ray-tracing structure builds read on the CPU comes back.
+                && !crate::hwrt::cpu_reads(a, b - a);
         let aliased = left_here
             && !left
             && unified_alias()
