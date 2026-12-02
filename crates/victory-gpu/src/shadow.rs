@@ -289,7 +289,116 @@ struct Card {
     /// Whether this is [`by_address`]'s copy of an arena, and where its card side lies: the bytes
     /// of those on the card are [`ARENA_CARD_BYTES`], not the windows' [`WINDOW_CARD_BYTES`].
     arena: Arena,
+    /// With [`gpu_pull`]: the card copies what the title wrote from the title's own pages.
+    pull: Option<Box<Pull>>,
 }
+
+/// Whether big copies in the card's memory have what the title wrote copied up by the card
+/// itself, from the title's own pages (`VICTORY_GPU_PULL=1`; off by default): see
+/// `docs/gpu-pull.md`. For copies of [`gpu_pull_min`] bytes or more whose memory is views of
+/// the page pool that open as heaps ([`crate::inplace::place_view_part`]).
+pub(crate) fn gpu_pull() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GPU_PULL").is_some_and(|v| v == "1"))
+}
+
+/// The smallest copy that pulls (`VICTORY_GPU_PULL_MIN_MB`, 64).
+fn gpu_pull_min() -> u64 {
+    static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| std::env::var("VICTORY_GPU_PULL_MIN_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(64) << 20)
+}
+
+/// Since the last frame line: bytes and ranges the card copied up from title pages itself
+/// ([`Pull`]), and pages taken back to the CPU's way because shaders write them.
+pub(crate) static PULLED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// A copy in the card's memory that the card brings up to date itself ([`gpu_pull`]): a buffer
+/// placed over each run of the title's views of it, which the card copies changed ranges from.
+///
+/// A 64 KiB page that shaders are declared to write, or whose writes stay on the card, is the
+/// CPU's from then on (`marks.0`): its CPU side is the merge base of copy-back. A page pulled
+/// before that is first copied to the CPU side and sent from there ([`Shadow::pull_written`]).
+pub(crate) struct Pull {
+    /// The title addresses of each run and the buffer placed over it.
+    runs: Vec<(usize, usize, crate::inplace::Placed)>,
+    /// The runs as the views showed them: (address, bytes, section, offset).
+    shown: Vec<(usize, usize, usize, u64)>,
+    /// [`crate::inplace::VIEWS_CHANGED`] when the runs were last found as they were.
+    views: AtomicU64,
+    /// Set for good when the views changed: the copy is the CPU's again.
+    off: std::sync::atomic::AtomicBool,
+    /// By 64 KiB page of title memory from `base`: written by shaders, pulled once.
+    marks: Mutex<(Vec<u64>, Vec<u64>)>,
+    /// The offsets in the copy to copy up at the next taking ([`card_dirty_pulled`]).
+    ranges: Mutex<Vec<(usize, usize)>>,
+    /// Where the copy's pages start (64 KiB aligned title address).
+    base: usize,
+}
+
+impl Pull {
+    /// For a copy of `[start, start + len)`: its runs opened and placed, if every part of it is
+    /// shown by views that open.
+    fn make(start: u64, len: u64) -> Option<Pull> {
+        let host = crate::host::host()?;
+        let base = (start as usize) & !(PULL_PAGE - 1);
+        let end = (start + len) as usize;
+        let shown = crate::inplace::runs_of(start as usize, len as usize)?;
+        if shown.len() > 16 {
+            return None;
+        }
+        let mut runs = Vec::new();
+        for &(at, bytes, _, _) in &shown {
+            let (from, to) = (at.max(start as usize), (at + bytes).min(end));
+            match crate::inplace::place_view_part(&host.device, from as u64, (to - from) as u64) {
+                Ok(placed) => runs.push((from, to, placed)),
+                Err((_, why)) => {
+                    tracing::info!(
+                        start = format_args!("{start:#x}"),
+                        len,
+                        %why,
+                        "a big copy does not pull: a run of it does not open (VICTORY_GPU_PULL)"
+                    );
+                    return None;
+                }
+            }
+        }
+        let words = (end - base).div_ceil(PULL_PAGE).div_ceil(64);
+        Some(Pull {
+            runs,
+            shown,
+            views: AtomicU64::new(crate::inplace::VIEWS_CHANGED.load(Ordering::Acquire)),
+            off: Default::default(),
+            marks: Mutex::new((vec![0; words], vec![0; words])),
+            ranges: Mutex::default(),
+            base,
+        })
+    }
+
+    /// Whether it still pulls: the views over it are as they were (looked at again only when
+    /// any view changed).
+    fn holds(&self, start: u64, len: u64) -> bool {
+        if self.off.load(Ordering::Acquire) {
+            return false;
+        }
+        let now = crate::inplace::VIEWS_CHANGED.load(Ordering::Acquire);
+        if self.views.load(Ordering::Acquire) == now {
+            return true;
+        }
+        if crate::inplace::runs_of(start as usize, len as usize).as_deref() == Some(&self.shown[..]) {
+            self.views.store(now, Ordering::Release);
+            return true;
+        }
+        false
+    }
+
+    /// The 64 KiB pages of title memory `[from, to)`: the first, and the one past the last.
+    fn pages(&self, from: usize, to: usize) -> (usize, usize) {
+        ((from - self.base) / PULL_PAGE, (to - self.base).div_ceil(PULL_PAGE))
+    }
+}
+
+/// The unit of [`Pull`]'s marks.
+const PULL_PAGE: usize = 64 << 10;
 
 /// What a [`Card`] is of the ray-tracing arenas of title memory by address.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -564,6 +673,15 @@ pub(crate) fn card_split_line(frames: f64) {
         let w = usize::from(shadow.written());
         copies[w] += 1;
         bytes[w] += shadow.len;
+    }
+    if gpu_pull() {
+        let [bytes, ranges, demoted] = [0, 1, 2].map(|i| PULLED[i].swap(0, Ordering::Relaxed) as f64 / frames);
+        tracing::info!(
+            "copied up by the card from the title's pages per frame (VICTORY_GPU_PULL): {:.1} MB in {:.0} copies; pages taken back to the CPU's way as shaders write them {:.1}",
+            bytes / 1e6,
+            ranges,
+            demoted
+        );
     }
     tracing::info!(
         "copies in the card's memory by whether shaders write them: never {} ({} MB), written {} ({} MB); sent up per frame:          never-written {:.1} MB in {:.0} ranges, written {:.1} MB in {:.0} ranges",
@@ -1161,6 +1279,7 @@ fn card_late_windows() {
             sent: Mutex::default(),
             touched: Default::default(),
             me: std::sync::OnceLock::new(),
+            pull: None,
             size: len,
             arena: Arena::No,
         });
@@ -1282,7 +1401,10 @@ impl SentRuns {
 /// that send knows the card did not hold these bytes yet
 /// ([`Shadow::card_merge_relay`]). Notes of sends that every fetch still to
 /// be merged came after are dropped.
-pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, DirtyRanges)> {
+///
+/// With them, the ranges each copy that pulls ([`Pull`]) has the card copy up.
+pub(crate) fn card_dirty_pulled(sent_as: u64) -> (Vec<(Arc<Shadow>, DirtyRanges)>, Vec<(Arc<Shadow>, Vec<(usize, usize)>)>) {
+    let mut pulled: Vec<(Arc<Shadow>, Vec<(usize, usize)>)> = Vec::new();
     let mut out: Vec<(Arc<Shadow>, DirtyRanges)> = Vec::new();
     let mut touched = std::mem::take(&mut *TOUCHED.lock().unwrap_or_else(|e| e.into_inner()));
     touched.sort_unstable_by_key(|weak| weak.as_ptr() as usize);
@@ -1306,13 +1428,19 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, DirtyRanges)> {
                 }
                 ranges
             });
+        if ranges.is_some() {
+            let taken = shadow.pull_taken();
+            if !taken.is_empty() {
+                pulled.push((shadow.clone(), taken));
+            }
+        }
         if let Some(ranges) = ranges
             && !ranges.is_empty()
         {
             out.push((shadow, ranges));
         }
     }
-    out
+    (out, pulled)
 }
 
 /// Diagnostics (`crate::host::upcheck`, nothing in the air): copies whose
@@ -6118,6 +6246,7 @@ impl Shadow {
             // seen by write watching.
             self.written.store(true, Ordering::Relaxed);
             let len = len.min(self.left(address));
+            self.pull_written(address as usize, len as usize);
             list.defer_gpu_write(self, address as usize, len as usize);
             return;
         }
@@ -6132,6 +6261,7 @@ impl Shadow {
                     && (wc_pieces() || self.write_combined())
             };
             for (a, b) in unified_pieces(address, len.min(self.left(address)), false, wc_left, Some(self)) {
+                self.pull_written(a as usize, (b - a) as usize);
                 list.defer_gpu_write(self, a as usize, (b - a) as usize);
             }
             return;
@@ -6147,6 +6277,7 @@ impl Shadow {
             && !crate::hwrt::cpu_reads(address, len)
         {
             let clamped = len.min(self.left(address));
+            self.pull_written(address as usize, clamped as usize);
             list.note_batch_write(address, clamped);
             self.written.store(true, Ordering::Relaxed);
             WC_LEFT.fetch_add(clamped, Ordering::Relaxed);
@@ -6160,6 +6291,7 @@ impl Shadow {
         if unified_stats() {
             unified_pieces(address, len, false, false, None);
         }
+        self.pull_written(address as usize, len as usize);
         list.defer_gpu_write(self, address as usize, len as usize);
     }
 
@@ -6190,6 +6322,7 @@ impl Shadow {
             for (a, b) in unified_pieces(address, len, false, wc_left, Some(self)) {
                 #[cfg(feature = "diagnostics")]
                 crate::host::wide_write(a, b - a, pipeline);
+                self.pull_written(a as usize, (b - a) as usize);
                 list.defer_gpu_write(self, a as usize, (b - a) as usize);
             }
             return;
@@ -6201,6 +6334,7 @@ impl Shadow {
             && !crate::hwrt::cpu_reads(address, len)
         {
             let clamped = len.min(self.left(address));
+            self.pull_written(address as usize, clamped as usize);
             list.note_batch_write(address, clamped);
             self.written.store(true, Ordering::Relaxed);
             WC_LEFT.fetch_add(clamped, Ordering::Relaxed);
@@ -6241,6 +6375,7 @@ impl Shadow {
                 for (a, b) in ranges {
                     #[cfg(feature = "diagnostics")]
                     crate::host::wide_write(a, b - a, pipeline);
+                    self.pull_written(a as usize, (b - a) as usize);
                     list.defer_gpu_write(self, a as usize, (b - a) as usize);
                 }
             }
@@ -6249,6 +6384,7 @@ impl Shadow {
         self.written.store(true, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         crate::host::wide_write(address, len, pipeline);
+        self.pull_written(address as usize, len as usize);
         list.defer_gpu_write(self, address as usize, len as usize);
     }
 
@@ -6283,6 +6419,7 @@ impl Shadow {
     /// memory (fresh snapshots cost ~2.3 million page faults per world
     /// frame).
     pub(crate) fn writing(&self, address: usize, len: usize) {
+        self.pull_written(address, len);
         if self.place.is_some() {
             return;
         }
@@ -7673,6 +7810,9 @@ impl Shadow {
     /// Copies title memory `[from, to)` (inside the buffer) into the copy;
     /// `known`: the copy held it before ([`send_changed`]).
     fn take(&self, from: usize, to: usize, known: bool) -> usize {
+        if self.pull_take(from, to) {
+            return to - from;
+        }
         thread_local! {
             /// A page of title memory, as read.
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -7816,6 +7956,134 @@ impl Shadow {
         {
             TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).push(me.clone());
         }
+    }
+
+    /// [`Pull`]: title memory `[from, to)` changed and none of its pages is the CPU's: it is
+    /// noted for the card to copy up, and the CPU side is left as it is. `false`: the CPU's way.
+    fn pull_take(&self, from: usize, to: usize) -> bool {
+        let Some(card) = self.card.as_ref() else {
+            return false;
+        };
+        let Some(pull) = card.pull.as_deref() else {
+            return false;
+        };
+        if from >= to {
+            return false;
+        }
+        if !pull.holds(self.start, self.len) {
+            self.pull_stop(pull);
+            return false;
+        }
+        let start = self.start as usize;
+        let (first, last) = pull.pages(from, to);
+        {
+            let mut marks = pull.marks.lock().unwrap_or_else(|e| e.into_inner());
+            if (first..last).any(|p| marks.0[p / 64] & (1 << (p % 64)) != 0) {
+                return false;
+            }
+            for p in first..last {
+                marks.1[p / 64] |= 1 << (p % 64);
+            }
+            pull.ranges.lock().unwrap_or_else(|e| e.into_inner()).push((from - start, to - start));
+        }
+        self.changed(from - start, to - start);
+        if !card.touched.swap(true, Ordering::AcqRel)
+            && let Some(me) = card.me.get()
+        {
+            TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).push(me.clone());
+        }
+        true
+    }
+
+    /// [`Pull`]: shaders write title memory `[address, address + len)`, or their writes stay on
+    /// the card: its pages are the CPU's from now on, and those pulled before are copied to the
+    /// CPU side and sent from there.
+    fn pull_written(&self, address: usize, len: usize) {
+        let Some(pull) = self.card.as_ref().and_then(|c| c.pull.as_deref()) else {
+            return;
+        };
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), address.saturating_add(len).min(end));
+        if from >= to {
+            return;
+        }
+        let (first, last) = pull.pages(from, to);
+        let mut again: Vec<(usize, usize)> = Vec::new();
+        {
+            let mut marks = pull.marks.lock().unwrap_or_else(|e| e.into_inner());
+            for p in first..last {
+                let bit = 1u64 << (p % 64);
+                if marks.0[p / 64] & bit != 0 {
+                    continue;
+                }
+                marks.0[p / 64] |= bit;
+                PULLED[2].fetch_add(1, Ordering::Relaxed);
+                if marks.1[p / 64] & bit != 0 {
+                    let (a, b) = ((pull.base + p * PULL_PAGE).max(start), (pull.base + (p + 1) * PULL_PAGE).min(end));
+                    match again.last_mut() {
+                        Some(last) if last.1 == a => last.1 = b,
+                        _ => again.push((a, b)),
+                    }
+                }
+            }
+        }
+        for (a, b) in again {
+            self.copy(a, b);
+        }
+    }
+
+    /// [`Pull`]: the views over the copy changed; it is the CPU's again for good, all of it
+    /// brought up to date and sent.
+    fn pull_stop(&self, pull: &Pull) {
+        if pull.off.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        tracing::warn!(
+            start = format_args!("{:#x}", self.start),
+            len = self.len,
+            "a copy that pulled is the CPU's again: the title's views over it changed (VICTORY_GPU_PULL)"
+        );
+        pull.ranges.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.copy(self.start as usize, (self.start + self.len) as usize);
+    }
+
+    /// [`Pull`]: the offsets to copy up now, taken, those that overlap or touch as one.
+    pub(crate) fn pull_taken(&self) -> Vec<(usize, usize)> {
+        self.card
+            .as_ref()
+            .and_then(|c| c.pull.as_deref())
+            .map(|p| joined(std::mem::take(&mut *p.ranges.lock().unwrap_or_else(|e| e.into_inner()))))
+            .unwrap_or_default()
+    }
+
+    /// [`Pull`]: records on `list` the card's copies of the offsets `ranges` of the copy, from
+    /// the buffers placed over the title's pages into its side in the card's memory.
+    ///
+    /// # Safety
+    /// `list` is open; the copy and the placed buffers are alive while it runs.
+    pub(crate) unsafe fn pull_record(&self, list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList, ranges: &[(usize, usize)]) {
+        let Some(pull) = self.card.as_ref().and_then(|c| c.pull.as_deref()) else {
+            return;
+        };
+        let start = self.start as usize;
+        let (mut bytes, mut n) = (0u64, 0u64);
+        for &(a, b) in ranges {
+            let (from, to) = (start + a, start + b);
+            for (run_from, run_to, placed) in &pull.runs {
+                let (x, y) = (from.max(*run_from), to.min(*run_to));
+                if x >= y {
+                    continue;
+                }
+                // SAFETY: as the caller says; both ranges lie in their buffers.
+                unsafe {
+                    list.CopyBufferRegion(&self.buffer, (x - start) as u64, &placed.buffer, (x - run_from) as u64 + placed.bias, (y - x) as u64);
+                }
+                bytes += (y - x) as u64;
+                n += 1;
+            }
+        }
+        PULLED[0].fetch_add(bytes, Ordering::Relaxed);
+        PULLED[1].fetch_add(n, Ordering::Relaxed);
     }
 
     /// Whether shaders were ever declared to write it.
@@ -8156,6 +8424,7 @@ impl Shadow {
                 sent: Mutex::default(),
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
+                pull: None,
                 size: len.next_multiple_of(PIECE as u64),
                 arena: Arena::No,
             });
@@ -8380,6 +8649,7 @@ mod land_tests {
             sent: Mutex::default(),
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
+                pull: None,
             size: len as u64,
             arena: super::Arena::No,
         });
@@ -9119,6 +9389,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
                 sent: Mutex::default(),
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
+                pull: None,
                 size,
                 arena: Arena::No,
             }
@@ -9141,6 +9412,17 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
         }
         let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
         shadow.card = card;
+        if gpu_pull() && len >= gpu_pull_min() && let Some(card) = shadow.card.as_mut() {
+            card.pull = Pull::make(key.0, len).map(Box::new);
+            if let Some(pull) = &card.pull {
+                tracing::info!(
+                    start = format_args!("{:#x}", key.0),
+                    len,
+                    runs = pull.runs.len(),
+                    "a big copy in the card's memory is brought up to date by the card from the title's pages (VICTORY_GPU_PULL)"
+                );
+            }
+        }
         if crate::residency::class_of(&shadow.buffer) != crate::residency::HeapClass::DeviceLocal {
             shadow.fallback = (size, admission.err().unwrap_or(crate::residency::Fallback::AllocationFailed));
             crate::residency::fallback_add(shadow.fallback.0, shadow.fallback.1);
@@ -9534,6 +9816,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         sent: Mutex::default(),
         touched: Default::default(),
         me: std::sync::OnceLock::new(),
+        pull: None,
         size: len,
         arena,
     });
@@ -9684,6 +9967,7 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
             sent: Mutex::default(),
             touched: Default::default(),
             me: std::sync::OnceLock::new(),
+            pull: None,
             size: len,
             arena: Arena::No,
         }

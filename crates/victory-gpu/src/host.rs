@@ -5417,6 +5417,9 @@ struct CardTake<'a> {
     dirty: Vec<(std::sync::Arc<crate::shadow::Shadow>, std::sync::Arc<Vec<(usize, usize)>>)>,
     whole: Vec<std::sync::Arc<crate::shadow::Shadow>>,
     own: Option<send::Own>,
+    /// Of copies that pull (`crate::shadow::gpu_pull`): the offsets the card copies up from the
+    /// title's pages, ahead of the sends.
+    pulled: Vec<(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)>,
 }
 
 /// Returns sorted, coalesced ranges for `ranges`: borrows `ranges` directly
@@ -8220,8 +8223,14 @@ impl Host {
             None => 0,
         };
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
-        let mut dirty = crate::shadow::card_dirty(sent_as);
+        let (mut dirty, pulled) = crate::shadow::card_dirty_pulled(sent_as);
         gathering.end();
+        // A copy that only pulls goes with the others (they are held until the list ran).
+        for (shadow, _) in &pulled {
+            if !dirty.iter().any(|(s, _)| Arc::ptr_eq(s, shadow)) {
+                dirty.push((shadow.clone(), Arc::new(Vec::new())));
+            }
+        }
         if declared.is_empty() && dirty.is_empty() && looked.is_empty(&declared) {
             return None;
         }
@@ -8256,6 +8265,7 @@ impl Host {
             dirty,
             whole,
             own,
+            pulled,
         })
     }
 
@@ -8271,6 +8281,7 @@ impl Host {
             dirty,
             whole,
             own,
+            pulled,
         } = take;
         let shared = CARD_SHARED.get()?;
         let mut used: Vec<(bool, Prelude)> = Vec::new();
@@ -8301,6 +8312,11 @@ impl Host {
                     let timed = crate::cardmeter::begin(list, crate::cardmeter::Kind::Sync);
                     if upcheck::on() {
                         looks = upcheck::record(self, list, &dirty);
+                    }
+                    // What the card copies up itself, first: a page sent from the CPU's side
+                    // in the same submission (one shaders came to write) goes over it.
+                    for (shadow, ranges) in &pulled {
+                        shadow.pull_record(list, ranges);
                     }
                     // Every copy first, then one barrier call, then every
                     // pass: a wait between each copy and its pass had the

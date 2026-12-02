@@ -398,7 +398,7 @@ fn forget_regions(at: usize, len: usize) {
 /// [`place_view_checked`]'s work: the shared heap of the section run that holds
 /// `[start, start + len)`, and one buffer placed in it over the aligned range. `Err` is the
 /// reason a copy must be made and what the registry said.
-fn place_view_part(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, (crate::residency::NoDirect, String)> {
+pub(crate) fn place_view_part(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, (crate::residency::NoDirect, String)> {
     use crate::residency::NoDirect;
     let at = start & !(K64 as u64 - 1);
     let end = (start + len.max(1)).next_multiple_of(K64 as u64);
@@ -631,6 +631,10 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     whole: Vec::new(),
 });
 
+/// Bumped at every change of the title's views ([`title_memory_view`], [`views_gone`]): a copy
+/// that pulls (`crate::shadow::Pull`) looks again at its runs when it moved.
+pub(crate) static VIEWS_CHANGED: AtomicU64 = AtomicU64::new(0);
+
 static VIEWS_MIN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
 static VIEWS_MAX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static PAGES_TWICE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -715,6 +719,7 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
             v.pages_twice += usize::from(twice);
         }
         sync_view_bounds(&v);
+        VIEWS_CHANGED.fetch_add(1, Ordering::Release);
     }
     // This view is writable from now on: a guard over the same bytes at
     // another view must look at them again, and the pages are noted written
@@ -755,6 +760,7 @@ pub(crate) fn views_gone(at: usize, len: usize) {
         }
     }
     sync_view_bounds(&v);
+    VIEWS_CHANGED.fetch_add(1, Ordering::Release);
 }
 
 /// The 64 KiB pages of `[start, end)` that the title shows at other
@@ -990,6 +996,28 @@ pub(crate) fn cover_layout(at: usize, len: usize) -> String {
     }
     let shown: Vec<String> = runs.iter().take(24).map(|r| format!("{:#x}+{:#x}=s{:#x}@{:#x}", r.0, r.1, r.2, r.3)).collect();
     format!("{} runs: {}", runs.len(), shown.join(" "))
+}
+
+/// The title's views over all of `[at, at + len)` as runs of one section each (address,
+/// bytes, section, offset), joined where one continues the last in address and in the
+/// section; `None` where a part shows nothing.
+pub(crate) fn runs_of(at: usize, len: usize) -> Option<Vec<(usize, usize, usize, u64)>> {
+    let v = views();
+    let end = at.checked_add(len)?;
+    let first = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at).map(|(&base, _)| base)?;
+    let mut runs: Vec<(usize, usize, usize, u64)> = Vec::new();
+    let mut reached = first;
+    for (&base, &(bytes, section, offset)) in v.views.range(first..end) {
+        if base != reached {
+            return None;
+        }
+        match runs.last_mut() {
+            Some(r) if r.0 + r.1 == base && r.2 == section && r.3 + r.1 as u64 == offset => r.1 += bytes,
+            _ => runs.push((base, bytes, section, offset)),
+        }
+        reached = base + bytes;
+    }
+    (reached >= end).then_some(runs)
 }
 
 /// The whole stretch of views around `[at, at + len)` that follow one
