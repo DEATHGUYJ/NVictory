@@ -1,106 +1,92 @@
 # NVictory
 
-**NVictory is [DEATHGUYJ](https://github.com/DEATHGUYJ)'s NVIDIA build, set up and measured on an RTX
-3080 12 GB, a Ryzen 5 5600T (6 cores, 12 threads) and 32 GB of RAM.** Its default branch, `combined`, is
-[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) (merged to `7d93ee07`,
-2026-11-30), with fixes from [readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound) and
-NVictory's own work on top. Everything below this section is that fork's README, kept as it is.
+**NVictory is [DEATHGUYJ](https://github.com/DEATHGUYJ)'s NVIDIA build of the VIctory compatibility
+layer**, which runs the Xbox Series version of the title on Windows from your own copy. It is set up and
+measured on one PC: an RTX 3080 12 GB, a Ryzen 5 5600T (6 cores, 12 threads) and 32 GB of RAM. Its
+default branch, `combined`, is [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)
+with work from other forks and NVictory's own on top. Everything below the line further down is the
+inherited documentation (settings, the F1 menu, how the layer works), kept as it is.
 
-## Running it on this PC
+## Running it
 
-1. Build or download `victory.exe` (`cargo build --release --locked -p victory`, or the newest **Build**
-   run's artifacts in the Actions tab).
-2. Once after every update of the layer or of the NVIDIA driver, make every shader and pipeline first:
-   `scripts\play-nvidia.ps1 -Exe <...>\game_scarlett_master.exe -Preload` (or
-   `victory.exe preload --all <game folder>`, or F1's PRELOAD SHADERS). It builds all ~6,300 pipelines
-   into the pipeline library; without it the first runs after an update stall for seconds at a time
-   while shaders compile (longest frame 2.9 s before, 0.2 s after).
-3. Play with `scripts\play-nvidia.ps1 -Exe <...>\game_scarlett_master.exe` (it replaced
-   `play-foxhound.ps1`). F1 is the settings menu; with a pad that is not a DualSense (a GameSir,
-   say), set CONTROLS to GAMEPAD.
-4. Frame generation on the 3080 is AMD's FSR 3 at 2x: fetch AMD's files once with `Get-AMD-FSR.cmd`,
-   then in F1 set FRAME GENERATION 2X, FRAME GEN TYPE FSR 3, and the frame-rate cap to 60 (a cap of 30
-   caps what is shown). Measured: 18.9 frames made, 37.8 shown.
-5. With 32 GB, keep a page file of 32-64 GB.
+1. Build `victory.exe` (`cargo build --release --locked -p victory`), or take the newest **Build** run's
+   artifacts from the Actions tab.
+2. Play with `scripts\play-nvidia.ps1 -Exe <your game folder>\game_scarlett_master.exe`. F1 opens the
+   settings menu. With a pad that is not a DualSense, set CONTROLS to GAMEPAD.
+3. **Shaders and pipelines (preload).** After an update of this build or of the NVIDIA driver, every
+   shader is translated again and the pipelines are rebuilt. The launcher does this by itself before
+   the game starts when it finds the cache out of date; you can also run it yourself with
+   `play-nvidia.ps1 ... -Preload`, `victory.exe preload --all <game folder>`, or F1's PRELOAD SHADERS.
+   Without it the first runs stall for seconds at a time while shaders compile (longest frame 2.9 s
+   before, 0.2 s after).
+   - **Switching between the Series S and Series X profiles needs no new preload.** Every shader of the
+     title is translated either way. Pipelines a profile has not used before are built the first time
+     they are needed (some stutter in that first session) and recorded; a preload afterwards builds
+     them ahead for later sessions.
+4. With 32 GB of RAM, keep a page file of 32 to 64 GB.
 
-`scripts	est-run.ps1` plays for a set time (5 minutes by default), closes the game and prints the log
-lines to send back; see [docs/testing-and-running.md](docs/testing-and-running.md).
+`scripts\test-run.ps1` plays for a set time, closes the game and prints the log lines that matter; see
+[docs/testing-and-running.md](docs/testing-and-running.md).
 
-## Where it stands on this PC (2026-12-01)
+## Performance on this PC
 
-Series S profile, DLSS Quality. The prologue's cutscene: about 25 frames a second. Idle in the world of
-the first mission (a 10-minute run reaches it, the boat on open water): about 22.6, 3,600 draws a frame,
-no frame over 100 ms. The frame is limited by the CPU: the process keeps 8-9 of the 12 hardware threads
-busy (the title's own threads, the layer's six list translators, its submitting thread, which spends 30-35
-ms of each frame preparing), and the card is 70-83 % busy. The line `threads:` in the log says where the
-CPU time goes, every five seconds.
+Series S profile, rendered at 1280x720 with DLSS Quality to 1920x1080, frame cap 60, ray tracing and
+frame generation off. "World" is the first mission's open world, standing on the boat (reached about
+four minutes after the prologue's cutscene starts); "cutscene" is the prologue's.
 
-## What NVictory adds
+| | Before this work | Now |
+|---|---|---|
+| **World** | 22.2 fps | **26.3-27.3 fps** (about +21 %) |
+| World, frames over 50 ms | 26-67 % | 10-13 % |
+| **Cutscene** | 24.1 fps (at the old 30 cap) | **29-30 fps** (cap now 60) |
+| **World with hardware ray tracing** (F1 HARDWARE RAY TRACING) | 18.6 fps | **24.2 fps** (about +30 %) |
+| **Cutscene with hardware ray tracing** | 18.5 fps | **23.1-23.3 fps** (about +25 %) |
 
-Every change keeps the old way behind a switch.
+Every number is a run of the game, compared with the same build with the change switched off, two or
+three runs a side (run to run the noise is about ±2 %). Gains of separate changes do not simply add up:
+when one limit goes, the next one sets the frame. What limits the frame now: the CPU, nearly full
+(the title's own threads, the layer's six list translators and its submitting thread), with the card
+about 85-90 % busy.
 
-**The freeze, fixed.** On this PC the title froze about ten seconds in with a black window:
-`XMemVirtualAlloc` limited to the title's window [4 GiB, 2^37) hung in the kernel when the window was
-full. Reservations there are now placed by our own walk of the address map, and the upload pool gives
-back address space when the title needs it (`VICTORY_XMEM_PLACE=0`: the kernel's search). trustno1's own
-first-fit search comes after the walk, the kernel's last. `VICTORY_XMEM_WATCH_MS` logs a call that does
-not come back.
+## What made it faster
 
-**CPU time, where this 6-core CPU runs short.**
+Every change below keeps the old way behind a switch (named in each row), so a problem can be ruled in
+or out without a new build.
 
-- The launcher presents from a queue and thread of its own (`VICTORY_PRESENT_QUEUE=1`): NVIDIA's Present
-  sleeps until the card has run the frame, and the submitting thread stood still for as long (some 7 ms a
-  frame). Measured here: 23.8 against 22.4 frames a second idle in the world, 25.3 against 24.7 in the
-  cutscene; frames a little less even (95th percentile 56 against 52 ms) and up to a frame more latency.
-  Frame generation keeps its own swap chain. `-More @{VICTORY_PRESENT_QUEUE='0'}` turns it off.
-- The launcher prepares each submission while the one before it is sent by a thread of its own
-  (`VICTORY_SUBMIT_SPLIT=1`, from Biskwit/VIctory-reloaded): the submitting thread was what held the frame.
-  Measured here: 24.8 against 23.9 frames a second idle in the world, 25.9 against 25.3 in the cutscene.
-- The threads a frame waits for (the submitting thread, the list translators, the refresh helpers) run
-  at least at the game's own top working priority, read from the thread census every five seconds
-  (`VICTORY_FOLLOW_TITLE_PRIORITY=0` turns it off). The game ran 14 threads at +2 above ours at +1 and
-  preempted them. Measured here: 25.35 against 24.45 frames a second idle in the world, frames over 50 ms
-  15 % against 23 %; the cutscene 26.2 against 25.9.
-- Big copies of title memory in the card's memory are brought up to date by the card itself, from
-  the title's own pages (`VICTORY_GPU_PULL=1` in the launcher; `docs/gpu-pull.md`): a 174 MB buffer
-  the game rewrites every frame was 44 % of all CPU copying. Measured here: 25.5 against 24.6 frames a
-  second idle in the world, frames over 50 ms 13 % against 18 %.
-- What shaders write in the write-combined part of a big mixed copy stays on the card instead of being
-  copied back to title memory (`VICTORY_UNIFIED_BACK` without `wc` and `gpu-ro`, `VICTORY_WC_PIECES=1`, in
-  the launcher). Measured here: 26.8 against 25.2 frames a second idle in the world; the cutscene the same.
-- The list translators follow the CPU: half its hardware threads, from 3 to 8 (6 here;
-  `VICTORY_THIN_THREADS`). Measured here: 4 beat 8 in the cutscene, and 6 beat 4 both there and idle in
-  the world of the first mission (22.6 against 22.2 frames a second, 5-7 % against 9-12 % of frames over
-  50 ms). The launcher's join parts follow the CPU too (a third of its threads below 16).
-- The history of remapped ranges joins its ranges in a map until a heap takes a snapshot, instead of
-  compacting the full queue under its lock: 2-44 ms a frame of the lock held went to about 0.3 ms,
-  copy-back 13.6 to 7.9 ms a frame (`VICTORY_REMAP_PENDING=0`: upstream's compaction with its backoff).
-- Host memory pressure is judged by the PC's size: on 24 GiB and more it starts at 2 GiB free and clears
-  over 3 GiB (`VICTORY_PRESSURE_GB=<start>,<clear>`; 3 and 5 below 24 GiB, as before). A 32 GB PC stands
-  near 4.4 GB free with the title running, so one dip held the layer in pressure for the rest of a session.
-- The read-back pool stays under pressure and lets its oldest buffers go when full: ~20 read-back buffers
-  a frame were made and freed again on the translating threads, for no memory saved
-  (`VICTORY_READBACK_POOL_PRESSURED=0`, `VICTORY_READBACK_POOL_LRU=0`).
+### Created for this build
 
-**From foxhound** (readmet3xt-lab/foxhound, cherry-picked):
+| Change | What it does | Measured here |
+|---|---|---|
+| **GPU pull** (`VICTORY_GPU_PULL=1`; [docs/gpu-pull.md](docs/gpu-pull.md)) | One 174 MB buffer the title rewrites every frame was 44 % of all the layer's CPU copying. Its memory is opened as a heap the card reads, and the card's copy engine copies the changed pages up itself; pages shaders write keep the CPU's way. | World 24.6 → 25.5 fps (+3.4 %), frames over 50 ms 18 → 13 % |
+| **Threads follow the title's priority** (`VICTORY_FOLLOW_TITLE_PRIORITY=0`: off) | The title ran 14 threads at +2 and preempted the layer's at +1. The thread census finds the title's top working priority every 5 s, and the submitting thread, the list translators and the refresh helpers follow it. | World 24.45 → 25.35 fps (+3.7 %), frames over 50 ms 23 → 15 %; cutscene 25.9 → 26.2 |
+| **Ray tracing keeps the cheap copy-back** (`VICTORY_HW_RT_BACK_ALL=1`: off) | With hardware ray tracing every shader write used to be copied back (the lighting flickered otherwise, because the structure builds read vertices on the CPU). Now the builds note what they read, and only that comes back. | Ray tracing on: world 18.6 → 24.2 fps, cutscene 18.5 → 23.2 fps; no flicker in frame-by-frame grabs |
+| **List translators: half the CPU's threads** (`VICTORY_THIN_THREADS`) | 3 to 8 translators by the CPU (6 on 12 threads), where 8 took cores from the title's threads on a 6-core CPU. | 8 → 4: cutscene 24.1 → 24.9 (+3.3 %); 4 → 6: world 22.2 → 22.6, cutscene 24.85 → 25.05 |
+| **Remapped ranges joined in a map** (`VICTORY_REMAP_PENDING=0`: off) | The history of remapped ranges was compacted under its lock; it is now joined as it goes. | Lock held 2-44 ms a frame → about 0.3 ms; copying back 13.6 → 7.9 ms a frame |
+| **Address placement that does not hang** (`VICTORY_XMEM_PLACE=0`: off) | On this PC the title froze ten seconds in: a reservation in its address window hung in the kernel. Reservations are placed by the layer's own walk of the address map. | The freeze is gone |
+| **Memory pressure judged by the PC's size** (`VICTORY_PRESSURE_GB`) | On 24 GB and more, pressure starts at 2 GB free (was 3, which a 32 GB PC sits near), so one dip no longer held the layer in pressure mode for the rest of a session. | Read-back buffers no longer made and freed ~20 times a frame |
+| **Read-back pool kept under pressure** (`VICTORY_READBACK_POOL_PRESSURED=0`, `VICTORY_READBACK_POOL_LRU=0`) | The pool keeps 32 MB under pressure and lets its oldest buffers go when full. | Less translator time lost to buffer churn |
+| **The driver's background shader work off below 16 threads** (`VICTORY_D3D12_BACKGROUND`) | The runtime recompiled pipelines on 1-1.4 cores every run. | About one core freed; card time the same |
+| **Diagnostics** | The `threads:` census (CPU time of every thread, by group), memory by address band, the title's refused thread placements, DirectStorage summaries. | — |
 
-- Water on 32-lane cards (NVIDIA): the tiled light program that never ended there no longer leaves dark
-  blocks on the water (`VICTORY_WATER_LOCAL_PLAIN`, `VICTORY_WATER_ALL_WRITE`).
-- On NVIDIA, the console's max/min/med3 and legacy products in exact native forms
-  (`VICTORY_HOST_FLOAT=0`: spelled out as before); bit-exact on the RTX 3080 by its test.
-- The fourth GPU particle emitter from models translates instead of being dropped every frame.
-- A texture takes the tightest free range of the texture blocks, not the lowest, so holes join into
-  blocks that go back (`VICTORY_POOL_TIGHTEST=0`).
+### Taken from other builds and turned on or tuned here
 
-**What the log tells.** `threads:` (each thread's CPU time by group; `VICTORY_THREAD_CENSUS=0`),
-`process memory:` (by address band, and the allocations that hold the most), the title's thread
-placement calls and the ones Windows refuses, DirectStorage's five-second summary, and with
-`VICTORY_LAND_READS=1` which code of ours reads back what a landing put into title memory.
+| Change | From | What it does | Measured here |
+|---|---|---|---|
+| **The base** | [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) (merged to `7d93ee07`), on [readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound) and [Marvisak/VIctory](https://github.com/Marvisak/VIctory) | The layer itself: loader, runtime services, Direct3D 12 back end, shader translator, DLSS through Streamline. | — |
+| **Present from a queue of its own** (`VICTORY_PRESENT_QUEUE=1`, launcher) | trustno1-coder/VIctory-NVIDIA (off there, never measured) | NVIDIA's Present sleeps until the card has run the frame; the submitting thread no longer waits in it. | World 22.4 → 23.8 fps (+6.3 %), cutscene 24.7 → 25.3 |
+| **Prepare a submission while the last is sent** (`VICTORY_SUBMIT_SPLIT=1`, launcher) | [Biskwit/VIctory-reloaded](https://github.com/Biskwit/VIctory-reloaded) `d5bd9d8`, also carried by Keel62155/VIctoryUnified | A second thread records and sends each prepared submission. | World 23.9 → 24.8 fps (+3.8 %), cutscene 25.3 → 25.9 |
+| **Write-combined writes stay on the card** (`VICTORY_UNIFIED_BACK`, `VICTORY_WC_PIECES=1`, launcher) | The memory-class copy-back rule already in the tree (off by default) | What shaders write in the write-combined part of big mixed buffers is not copied back to title memory. NVictory made GPU pull and ray tracing work with it. | World 25.2 → 26.8 fps (+6.3 %), copying back 13.7 → 9.8 ms; cutscene the same |
+| **Water, float forms, a particle emitter, tightest-fit textures** | foxhound (cherry-picked) | Dark blocks on the water on 32-lane cards fixed; exact NVIDIA forms of the console's min/max/med3; a fourth GPU particle emitter translated; textures placed in the tightest free range. | Picture fixes |
+| **Batched refresh guards** (`VICTORY_GUARD_BATCH`) | foxhound `8ecf5ab5` (its port of trustno1 `a6567e07`) | View memory a submission refreshes is guarded in one go. | No difference on this PC |
+| **The driver watch** (`VICTORY_DRIVER_WATCH`) | [uiliannn/VItoriaBr](https://github.com/uiliannn/VItoriaBr) | NVIDIA's event-log errors counted; the first turns a path under suspicion off. | — |
+| **Hardware ray tracing** (`VICTORY_HW_RT=1`, F1) | dyshay's PR #3706, ported from Leslie-d-a/VIctory-NVIDIA-HWRT and dakisback2 | The title's rays on the card's ray-tracing cores. | See the ray-tracing rows above |
 
-**Also:** the driver watch (`crates/victory-gpu/src/drvwatch.rs`, from
-[uiliannn/VItoriaBr](https://github.com/uiliannn/VItoriaBr): NVIDIA's event-log errors counted, the
-first one turning the indirect-window path off; `VICTORY_DRIVER_WATCH=0`), ready builds on every push
-(Actions, newest **Build** run, Artifacts), and CI with a check of the PowerShell scripts.
+### Tried here and left out (measured, no gain on this PC)
+
+A faster texture hash (AES, from ProjectLeonida/mandy), caches of descriptor views and tables, skipping
+repeated table binds, sharing tables between lists, more joined submission parts, pulling smaller buffers,
+and making the card's heaviest shaders faster (skipping them outright changed nothing: the card is not
+what holds the frame). Details are in the commit history.
 
 ---
 
@@ -904,8 +890,18 @@ A tree of other people's work with a little on top; the history is kept.
 - **[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)** and the
   people whose pull requests it carries: this tree, which NVictory's `combined` branch is built on.
 - **[uiliannn/VItoriaBr](https://github.com/uiliannn/VItoriaBr)**: the display-driver event-log watch.
-- NVictory's own additions are kept by [DEATHGUYJ](https://github.com/DEATHGUYJ); its earlier work
-  is on the `a-publier` branch.
+- **[Biskwit/VIctory-reloaded](https://github.com/Biskwit/VIctory-reloaded)** (and Keel62155/VIctoryUnified,
+  which carried it): preparing a submission while the one before it is sent.
+- **dyshay** (PR #3706), **Leslie-d-a/VIctory-NVIDIA-HWRT** and **dakisback2**: hardware ray tracing.
+- Studied, and a source of ideas for NVictory's own work:
+  **[ProjectLeonida/mandy](https://github.com/ProjectLeonida/mandy)** ("Leonida Continued", the active
+  continuation of this lineage), **[ReTerryDavis/ReVIctory](https://github.com/ReTerryDavis/ReVIctory)**
+  (an AMD RDNA 4 fork) and **[lobomfz/VIctory-xmem](https://github.com/lobomfz/VIctory-xmem)**, whose
+  title memory read by the card directly (on Linux, with a patched driver) led to NVictory's GPU pull.
+- NVictory's own additions (GPU pull, threads that follow the title's priority, ray tracing with the
+  cheap copy-back, the address placement that does not hang, and the rest listed under
+  [Created for this build](#created-for-this-build)) are kept by [DEATHGUYJ](https://github.com/DEATHGUYJ);
+  its earlier work is on the `a-publier` branch.
 - NVIDIA Streamline, DLSS and Reflex are NVIDIA's; they are loaded at run time
   from a folder you supply.
 - Much of this fork's code was written with
