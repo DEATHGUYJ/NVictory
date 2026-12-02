@@ -1402,6 +1402,156 @@ fn working_set_mb() -> u64 {
     counters.WorkingSetSize as u64 >> 20
 }
 
+/// Sparse buffers for windows (a reserved buffer whose 64 KiB tiles are mapped only where
+/// title memory is): whether tiles map into a heap in the PC's memory the CPU writes (write-back)
+/// and into one only the card uses, whether a tile not mapped reads zero by a copy and by a
+/// shader (and a store there is dropped, the device kept), and what mapping 512 tiles one by one
+/// costs on the queue.
+fn sparse(p: &mut Probe, rig: &mut Rig) {
+    const TILE: u64 = 64 << 10;
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+    // SAFETY: a plain query that fills our structure.
+    let _ = unsafe { rig.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut options).cast(), size_of_val(&options) as u32) };
+    p.lines.push(format!("sparse: tiled resources tier {}", options.TiledResourcesTier.0));
+    let kinds = [
+        ("a heap in the PC's memory the CPU writes (custom, write-back, L0)", D3D12_CPU_PAGE_PROPERTY_WRITE_BACK),
+        ("a heap in the PC's memory only the card uses (custom, not available, L0)", D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE),
+    ];
+    for (name, cpu) in kinds {
+        let props = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: cpu,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        };
+        let heap_desc = D3D12_HEAP_DESC { SizeInBytes: 1024 * TILE, Properties: props, Alignment: TILE, Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation.
+        let made = unsafe { rig.device.CreateHeap(&heap_desc, &mut heap) };
+        let Some(heap) = heap.filter(|_| made.is_ok()) else {
+            p.lines.push(format!("sparse, {name}: heap refused {}", hr(&made.map(|_| ()))));
+            continue;
+        };
+        let mut reserved: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a reserved buffer.
+        let made = unsafe {
+            rig.device.CreateReservedResource(
+                &buffer_desc(1024 * TILE, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut reserved,
+            )
+        };
+        let Some(reserved) = reserved.filter(|_| made.is_ok()) else {
+            p.lines.push(format!("sparse, {name}: reserved buffer refused {}", hr(&made.map(|_| ()))));
+            continue;
+        };
+        // Tiles of the buffer to tiles of the heap, one by one: the time of the recording.
+        let map = |rig: &Rig, pairs: &[(u32, u32)]| -> f64 {
+            let started = std::time::Instant::now();
+            for &(at, to) in pairs {
+                let coord = D3D12_TILED_RESOURCE_COORDINATE { X: at, Y: 0, Z: 0, Subresource: 0 };
+                let size = D3D12_TILE_REGION_SIZE { NumTiles: 1, UseBox: false.into(), ..Default::default() };
+                let (flag, start, count) = (D3D12_TILE_RANGE_FLAG_NONE, to, 1u32);
+                // SAFETY: live reserved buffer and heap; one tile each, inside both.
+                unsafe {
+                    rig.queue.UpdateTileMappings(
+                        &reserved,
+                        1,
+                        Some(&raw const coord),
+                        Some(&raw const size),
+                        &heap,
+                        1,
+                        Some(&raw const flag),
+                        Some(&raw const start),
+                        Some(&raw const count),
+                        D3D12_TILE_MAPPING_FLAG_NONE,
+                    );
+                }
+            }
+            started.elapsed().as_secs_f64() * 1000.0
+        };
+        // Tile 2 of the buffer to tile 1 of the heap, tile 5 to tile 3.
+        map(rig, &[(2, 1), (5, 3)]);
+        let mapped = rig.run(|_| {});
+        // SAFETY: the reserved buffer is live.
+        let gpu = unsafe { reserved.GetGPUVirtualAddress() };
+        let pattern: Vec<u8> = (0..4096u32).map(|i| (i as u8).wrapping_mul(7).wrapping_add(3)).collect();
+        // What goes into the mapped tile: by the CPU through a placed buffer over the heap, or by
+        // the card's copy where the CPU has no mapping.
+        let mut cpu_data: Option<(ID3D12Resource, usize)> = None;
+        let placed_note;
+        if cpu == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK {
+            match place_plain(&rig.device, &heap, TILE, TILE) {
+                Ok(buffer) => {
+                    let mut data = std::ptr::null_mut();
+                    // SAFETY: a mappable placed buffer of one tile.
+                    let ok = unsafe { buffer.Map(0, None, Some(&mut data)) };
+                    placed_note = format!("placed and mapped {}", hr(&ok));
+                    if ok.is_ok() {
+                        // SAFETY: the mapping holds one tile.
+                        unsafe { std::ptr::copy_nonoverlapping(pattern.as_ptr(), data.cast::<u8>(), pattern.len()) };
+                        cpu_data = Some((buffer, data as usize));
+                    }
+                }
+                Err(e) => placed_note = format!("placed REFUSED ({e})"),
+            }
+        } else {
+            placed_note = format!("filled by a copy {}", hr(&rig.store(&reserved, 2 * TILE, &pattern)));
+        }
+        let shown = rig.fetch(&reserved, 2 * TILE, pattern.len()).map(|b| b == pattern);
+        let hole = rig.fetch(&reserved, 0, 4096).map(|b| b.iter().all(|&x| x == 0));
+        // A shader at a tile not mapped (the store dropped, the loads zero), then at a mapped one.
+        let unmapped_shader = rig.shade(gpu);
+        // SAFETY: a plain query.
+        let removed = unsafe { rig.device.GetDeviceRemovedReason() };
+        let mapped_shader = cpu_data.as_ref().map(|&(_, data)| {
+            let data = data as *mut u32;
+            // SAFETY: our mapping of one tile.
+            unsafe {
+                data.write_volatile(40);
+                data.add(1).write_volatile(2);
+                data.add(2).write_volatile(0);
+            }
+            let ran = rig.shade(gpu + 2 * TILE);
+            // SAFETY: as above.
+            ran.is_ok() && unsafe { data.add(2).read_volatile() } == 42
+        });
+        // 512 tiles one by one: tiles 8.. of the buffer to 8.. of the heap.
+        let pairs: Vec<(u32, u32)> = (8..520).map(|t| (t, t)).collect();
+        let cost = map(rig, &pairs);
+        let started = std::time::Instant::now();
+        let settled = rig.run(|_| {});
+        let queue_ms = started.elapsed().as_secs_f64() * 1000.0;
+        p.lines.push(format!(
+            "sparse, {name}: tiles mapped {}; {placed_note}; the card sees what was put in a mapped tile {}; a tile not mapped reads zero \
+             by a copy {}; a shader at a tile not mapped {}, the device {}; a shader at a mapped tile reads and writes through the CPU's \
+             mapping {}; 512 tiles mapped one by one: {cost:.2} ms recording, the queue then {} in {queue_ms:.2} ms",
+            hr(&mapped),
+            shown.map_or_else(|e| format!("failed ({e})"), |b| b.to_string()),
+            hole.map_or_else(|e| format!("failed ({e})"), |b| b.to_string()),
+            hr(&unmapped_shader),
+            match &removed {
+                Ok(()) => "kept".to_owned(),
+                Err(e) => format!("REMOVED ({e})"),
+            },
+            mapped_shader.map_or("n/a (no CPU mapping)".to_owned(), |b| b.to_string()),
+            hr(&settled),
+        ));
+        if removed.is_err() {
+            return;
+        }
+    }
+}
+
+/// A plain buffer placed at `offset` of a heap of ours, in the common state.
+fn place_plain(device: &ID3D12Device, heap: &ID3D12Heap, offset: u64, size: u64) -> windows::core::Result<ID3D12Resource> {
+    let mut buffer: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation inside the heap.
+    unsafe { device.CreatePlacedResource(heap, offset, &buffer_desc(size, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)? };
+    buffer.ok_or_else(windows::core::Error::empty)
+}
+
 /// What the probe found. The lines are the whole account; the flags are
 /// what the stages build on.
 #[derive(Default)]
@@ -1457,6 +1607,7 @@ pub(crate) fn probe(device: &ID3D12Device, memory: &dyn Fn() -> Option<[u64; 4]>
             cost(&mut p, &mut rig, memory, mb);
         }
     }
+    sparse(&mut p, &mut rig);
     p.lines.push(format!(
         "VERDICT: private memory in place: reads {}, writes {}; the page pool's section in place: reads {}, writes {}, whatever the views do {}; \
          a reserved section is refused {} (the pool must be made committed to be opened)",

@@ -293,6 +293,39 @@ fn log_stats() {
     }
 }
 
+/// Title memory mapped anew since the last line (`crate::watch::title_memory_remapped`), at most
+/// [`REMAPS_KEPT`] ranges; and the calls and bytes of all of them.
+static REMAPS: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+static REMAPPED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+const REMAPS_KEPT: usize = 1 << 18;
+
+/// Notes a mapping of title memory for the line: how many fall in windows of ours.
+pub(crate) fn remapped(at: usize, len: usize) {
+    REMAPPED[0].fetch_add(1, Relaxed);
+    REMAPPED[1].fetch_add(len as u64, Relaxed);
+    let mut kept = REMAPS.lock().unwrap_or_else(|e| e.into_inner());
+    if kept.len() < REMAPS_KEPT {
+        kept.push((at, len));
+    }
+}
+
+/// The mappings since the last call: calls, MB, and how many of the kept ones touch a window
+/// outside buffers and how many a title buffer's copy.
+fn remaps_since() -> String {
+    let taken = std::mem::take(&mut *REMAPS.lock().unwrap_or_else(|e| e.into_inner()));
+    let (calls, bytes) = (REMAPPED[0].swap(0, Relaxed), REMAPPED[1].swap(0, Relaxed));
+    let mut spans = crate::shadow::spans();
+    spans.sort_unstable_by_key(|s| s.0);
+    let touches = |at: usize, len: usize, window: bool| {
+        let end = (at + len.max(1)) as u64;
+        let i = spans.partition_point(|s| s.0 < end);
+        spans[..i].iter().rev().take(64).any(|s| s.2 == window && s.0 + s.1 > at as u64)
+    };
+    let in_windows = taken.iter().filter(|&&(a, l)| touches(a, l, true)).count();
+    let in_buffers = taken.iter().filter(|&&(a, l)| touches(a, l, false)).count();
+    format!("title memory mapped since the last line: {calls} times, {} MB; in windows {in_windows}, in title buffers' copies {in_buffers}", bytes >> 20)
+}
+
 /// Starts the thread that logs the allocator's statistics ([`stats_on`]).
 fn start_collect() {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -378,6 +411,7 @@ fn log() {
         .iter()
         .map(|&(at, b, k)| format!("{at:#x} {} MB {}", mb(b), if k == Kind::Private { "private" } else { "mapped" }))
         .collect();
+    let remaps = remaps_since();
     let kinds = {
         let k = crate::shadow::live_kinds();
         format!(
@@ -390,7 +424,7 @@ fn log() {
         "process memory: {} MB private by the system ({} MB in memory), {} MB committed found by address in {} regions \
          ({} ms): at console addresses (the title's own) {} MB private and {} MB mapped ({} sections made, {} MB \
          reserved), at host addresses {} MB private (the layer's heap, stacks, the driver) and {} MB mapped (without the \
-         pipeline library's file, {} MB), images {} MB; the PC has {} MB free | held by us, in the process: shader \
+         pipeline library's file, {} MB), images {} MB; the PC has {} MB free; {remaps} | held by us, in the process: shader \
          containers {} ({} MB), translated shaders {} ({} MB host code), host copies of title memory {} ({} MB: {kinds}), XMem \
          heap blocks {} ({} MB); the pipeline library file {} MB, last save {} MB, {} MB let go from memory | in the \
          PC's memory shared with the card: staging of textures {} MB, upload buffers held by lists {} ({} MB) | named \
