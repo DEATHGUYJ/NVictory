@@ -13,8 +13,10 @@ inherited documentation (settings, the F1 menu, how the layer works), kept as it
    artifacts from the Actions tab.
 2. Play with `scripts\play-nvidia.ps1 -Exe <your game folder>\game_scarlett_master.exe`. F1 opens the
    settings menu. With a pad that is not a DualSense, set CONTROLS to GAMEPAD.
-3. **Shaders and pipelines (preload).** After an update of this build or of the NVIDIA driver, every
-   shader is translated again and the pipelines are rebuilt. The launcher does this by itself before
+3. **Shaders and pipelines (preload).** A preload translates every shader of the title, then builds
+   ("warms") the host pipeline of every pipeline the game has made, so the driver's cache has them
+   before a run needs one, and stores those it makes while loading. After an update of this build or of
+   the NVIDIA driver this has to be done again. The launcher does this by itself before
    the game starts when it finds the cache out of date; you can also run it yourself with
    `play-nvidia.ps1 ... -Preload`, `victory.exe preload --all <game folder>`, or F1's PRELOAD SHADERS.
    Without it the first runs stall for seconds at a time while shaders compile (longest frame 2.9 s
@@ -30,8 +32,10 @@ inherited documentation (settings, the F1 menu, how the layer works), kept as it
 
 ## Performance on this PC
 
-Series S profile, rendered at 1280x720 with DLSS Quality to 1920x1080, frame cap 60, ray tracing and
-frame generation off. "World" is the first mission's open world, standing on the boat (reached about
+The settings behind every number here (F1's MEDIUM preset): the **Series S** profile, the scene
+rendered at **1280x720** and brought to **1920x1080** by **DLSS Quality**, shown full screen on a
+2560x1440 monitor; frame cap **60**; ray tracing and frame generation **off** (except in the two rows
+that say otherwise); the lighting stand-ins on. "World" is the first mission's open world, standing on the boat (reached about
 four minutes after the prologue's cutscene starts); "cutscene" is the prologue's.
 
 | | Before this work | Now |
