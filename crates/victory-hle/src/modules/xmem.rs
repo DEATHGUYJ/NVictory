@@ -1089,6 +1089,7 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
+        victory_gpu::zerofill::title_allocated(at as usize, size);
     }
     // For hosts that cannot be asked whether memory is a placeholder (Wine).
     if !at.is_null() && kind & MEM_RESERVE_PLACEHOLDER != 0 {
@@ -1416,6 +1417,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, _attributes: u64) {
         if header.reservation.is_null() {
             dealloc(user.sub(header.layout.align()), header.layout);
         } else {
+            let _held = victory_gpu::zerofill::hold();
             victory_gpu::title_memory_freed(header.reservation as usize, header.layout.size());
             VirtualFree(header.reservation, 0, MEM_RELEASE);
         }
@@ -4555,6 +4557,8 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     // as they did), not the placeholder the host has.
     materialize_for(address as usize, size, Touch::TitleCall);
     // Splitting and joining placeholders changes nothing they show.
+    // Not while zero memory of it is given back (`victory_gpu::zerofill`).
+    let _held = victory_gpu::zerofill::hold();
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         victory_gpu::title_memory_freed(address as usize, size);
     }

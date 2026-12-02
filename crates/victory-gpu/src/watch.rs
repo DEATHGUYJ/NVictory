@@ -3915,8 +3915,18 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
             g.kernel.push((first, last));
         }
     }
+    // A give-back of zero memory under way (`crate::zerofill`) ends first;
+    // the next one sees this write and leaves its range alone.
+    drop(crate::zerofill::hold());
     crate::descriptor::host::remapped(at, len);
     KernelWrite(first, if len == 0 { first } else { last })
+}
+
+/// Whether a kernel write into title memory ([`kernel_writing`]) under way
+/// touches a block of `[at, at + len)`.
+pub(crate) fn kernel_writes_over(at: usize, len: usize) -> bool {
+    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    guards().kernel.iter().any(|&(f, l)| f < last && first < l)
 }
 
 impl Drop for KernelWrite {
@@ -4415,6 +4425,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    crate::zerofill::title_freed(at, len);
     let ro_len = if len != 0 {
         len
     } else if crate::shadow::has_gpu_readonly_from(at) {

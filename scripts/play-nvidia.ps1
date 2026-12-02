@@ -150,6 +150,10 @@ $settings = @{
     # RTX 3080 idle in the world: 26.3/27.3 against 25.7/25.0/24.9 fps, copying back 9.4-10.2 against 13.5-13.9 ms;
     # the cutscene the same (30.2/29.8 against 30.1/29.1). -More @{VICTORY_UNIFIED_BACK=''; VICTORY_WC_PIECES='0'}: off.
     VICTORY_UNIFIED_BACK = 'unknown,coherent,noncoherent,cpu-only'; VICTORY_WC_PIECES = '1'
+    # The title's own memory that is in the PC's memory and all zero is given back every 20 s (zerofill.rs, from
+    # ProjectLeonida/mandy #3052; here also under copies of ours no shader writes). Series X in the house, RTX 3080:
+    # 0.6 GB less in memory after 5 minutes, fps the same within noise. '0' in -More: off.
+    VICTORY_ZERO_FILL = '2'
     # Shader writes into big write-combined copies stay on the card (-5 ms a frame)
     VICTORY_WC_NO_BACK = '1'; VICTORY_WC_NO_BACK_MIN_KB = '1024'
     # The title's page-mapping copies kept without Windows views (no cutscene freezes at scene cuts)

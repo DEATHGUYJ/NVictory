@@ -319,6 +319,18 @@ unsafe impl Sync for Staging {}
 
 static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
 
+/// Whether a texture's staging buffer is kept over any of title memory
+/// `[at, at + len)` (`crate::zerofill`).
+pub(crate) fn staged_over(at: usize, len: usize) -> bool {
+    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    map.as_ref().is_some_and(|map| {
+        map.values().any(|s| {
+            let (start, bytes) = s.memory();
+            start < at + len && at < start + bytes
+        })
+    })
+}
+
 /// The buffer a texture the host writes is copied through into the texture
 /// of a view the title placed in its memory in another format
 /// ([`alias`]): every level of every layer as each of the two formats lays

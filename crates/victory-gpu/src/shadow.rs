@@ -9085,6 +9085,24 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
 /// For the in-place census (`crate::inplace`): the title buffers (start,
 /// bytes, false) and the windows outside buffers that have a copy (start,
 /// bytes, true).
+/// For `crate::zerofill`: the title memory of copies whose bytes the layer may write into title
+/// memory without the mapping lock (copy-back lands what shaders wrote into a copy they are
+/// declared to write), or that the card itself reads and writes in place or maps: (start, end).
+/// A copy no shader was ever declared to write has nothing landed into its title memory, so its
+/// zero pages may be given back.
+pub(crate) fn landing_spans() -> Vec<(u64, u64)> {
+    let landed = |s: &Shadow| s.written() || s.place.is_some() || s.mapped;
+    let mut spans: Vec<(u64, u64)> = buffers_read()
+        .map
+        .iter()
+        .filter(|(_, entry)| entry.shadow.as_deref().is_some_and(landed))
+        .map(|(key, entry)| (key.0, entry.end))
+        .collect();
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+    spans.extend(loose.iter().filter(|(_, s)| landed(s)).map(|(&(start, len), _)| (start, start + len)));
+    spans
+}
+
 pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
     let mut spans: Vec<(u64, u64, bool)> = buffers_read().map.iter().map(|(key, entry)| (key.0, entry.end - key.0, false)).collect();
     let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());

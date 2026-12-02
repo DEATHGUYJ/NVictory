@@ -269,6 +269,7 @@ fn on() -> bool {
 /// line's five-second part. A walk still running when the next is due is
 /// not doubled.
 pub(crate) fn line() {
+    crate::zerofill::line();
     static WALKING: AtomicBool = AtomicBool::new(false);
     if !on() || WALKING.swap(true, Relaxed) {
         return;
