@@ -128,13 +128,16 @@ $settings = @{
     VICTORY_CARD_REHASH_RUNS = '1'; VICTORY_JOIN_COPIES = '1'; VICTORY_CARD_STEPS = '2'
     # Not VICTORY_CARD_AWAKE (a compute job kept running between submissions): slower in the game, 17.4 fps against
     # 19.0 on an RTX 4070 Ti SUPER, and it held a menu back (#771). -More @{VICTORY_CARD_AWAKE='1'} turns it on.
-    VICTORY_CARD_BUFFERS_MIN_KB = '64'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_INDIRECT_BATCH = '2'
+    VICTORY_CARD_BUFFERS_MIN_KB = '64'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_INDIRECT_BATCH = '3'
     VICTORY_UPLOAD_AHEAD = '1'; VICTORY_SHOW_AFTER = '1'; VICTORY_MAP_THREADS = '1'
     # The swap chain on a queue and thread of its own: NVIDIA's Present sleeps until the card has run the frame, and
     # the submitting thread stood still for as long (7 ms a frame). RTX 3080, two runs each: idle in the world of the
     # first mission 23.8 against 22.4 fps, the cutscene 25.3 against 24.7; the median frame 41.9 against 43.5 ms, the
     # 95th percentile 56 against 52 (frames less even). Not with frame generation (its swap chain is its own).
     # -More @{VICTORY_PRESENT_QUEUE='0'} turns it off.
+    # Indirect batches stay open past the title's waits and draws; a record in a range shaders were declared to write
+    # opens a new one (VICTORY_INDIRECT_BATCH=3, was 2). Series X in the house, RTX 3080, two runs each: the card's time
+    # in the title's lists 35.0/35.1 against 36.2/36.0 ms a frame, frames over 100 ms 0.6 against 1.7-2.7 %.
     VICTORY_PRESENT_QUEUE = '1'
     # A submission is prepared while the one before it is sent, by a thread of its own (VICTORY_SUBMIT_SPLIT, from
     # Biskwit/VIctory-reloaded, on by default there): the submitting thread was the limit, 40-42 ms of a 42 ms frame.
