@@ -5824,6 +5824,28 @@ pub(crate) fn let_go_idle() {
 /// outside buffers, placed (the card reads title memory in place), mapped, then those with a
 /// side in the card's memory never written by shaders, written, of all those pulled by the card
 /// ([`gpu_pull`]), and those with no card side.
+/// For the memory line: the host copies whose CPU side lies in `[at, at + len)`, and their bytes.
+pub(crate) fn host_sides_in(at: usize, len: usize) -> (u64, u64) {
+    let mut seen = std::collections::HashSet::new();
+    let (mut n, mut bytes) = (0u64, 0u64);
+    let mut add = |s: &Arc<Shadow>| {
+        let d = s.data as usize;
+        if d >= at && d < at + len && seen.insert(Arc::as_ptr(s) as usize) {
+            n += 1;
+            bytes += s.len;
+        }
+    };
+    for entry in buffers_read().map.values() {
+        if let Some(s) = &entry.shadow {
+            add(s);
+        }
+    }
+    for s in LOOSE.read().unwrap_or_else(|e| e.into_inner()).values() {
+        add(s);
+    }
+    (n, bytes)
+}
+
 pub(crate) fn live_kinds() -> [u64; 7] {
     let mut kinds = [0u64; 7];
     let mut seen = std::collections::HashSet::new();

@@ -1735,18 +1735,92 @@ fn kind_of(at: usize, len: usize, known: &mut Vec<(usize, usize)>) -> usize {
     }
 }
 
+/// Of `[at, at + len)`: the bytes the title's views show, the bytes of
+/// private memory committed (outside views), and the rest (reserved,
+/// free or other), and the runs of views (joined where one continues the
+/// last in memory and in its section).
+fn holes_of(at: usize, len: usize) -> (u64, u64, u64, u64, u64, u64) {
+    let v = views();
+    let end = at + len;
+    let (mut shown, mut private, mut runs) = (0u64, 0u64, 0u64);
+    let (mut first_shown, mut last_shown) = (end, at);
+    let mut last: Option<(usize, usize, u64)> = None;
+    let mut gaps: Vec<(usize, usize)> = Vec::new();
+    let mut reached = at;
+    let start = v.views.range(..=at).next_back().map_or(at, |(&b, _)| b);
+    for (&base, &(bytes, section, offset)) in v.views.range(start..end) {
+        let (from, to) = (base.max(at), (base + bytes).min(end));
+        if to <= from {
+            continue;
+        }
+        if from > reached {
+            gaps.push((reached, from));
+        }
+        shown += (to - from) as u64;
+        first_shown = first_shown.min(from);
+        last_shown = last_shown.max(to);
+        if last != Some((base, section, offset)) {
+            runs += 1;
+        }
+        last = Some((base + bytes, section, offset + bytes as u64));
+        reached = to;
+    }
+    if reached < end {
+        gaps.push((reached, end));
+    }
+    drop(v);
+    for (mut p, stop) in gaps {
+        while p < stop {
+            // SAFETY: plain data filled in by the query.
+            let mut info: mem::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: a valid out pointer of the right size.
+            if unsafe { mem::VirtualQuery(p as *const c_void, &mut info, size_of_val(&info)) } == 0 {
+                break;
+            }
+            let to = ((info.BaseAddress as usize).saturating_add(info.RegionSize)).min(stop);
+            if info.Type == mem::MEM_PRIVATE && info.State == mem::MEM_COMMIT {
+                private += (to - p) as u64;
+            }
+            p = to.max(p + 1);
+        }
+    }
+    let (lead, trail) = if first_shown >= last_shown { (len as u64, 0) } else { ((first_shown - at) as u64, (end - last_shown) as u64) };
+    (shown, private, len as u64 - shown - private, runs, lead, trail)
+}
+
 /// The census lines for `spans` (start, bytes, whether a window outside
 /// buffers).
 fn census_of(spans: &[(u64, u64, bool)]) -> Vec<String> {
     let mut known = Vec::new();
     let (mut buffers, mut windows) = (Tally::default(), Tally::default());
+    let mut holes = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
     for &(start, len, window) in spans {
         let kind = kind_of(start as usize, len as usize, &mut known);
         let tally = if window { &mut windows } else { &mut buffers };
         tally.0[kind].0 += 1;
         tally.0[kind].1 += len;
+        if window && kind == 3 {
+            let (shown, private, rest, runs, lead, trail) = holes_of(start as usize, len as usize);
+            holes.5 += lead;
+            holes.6 += trail;
+            holes.0 += shown;
+            holes.1 += private;
+            holes.2 += rest;
+            holes.3 += runs;
+            holes.4 += 1;
+        }
     }
     let mut lines = Vec::new();
+    lines.push(format!(
+        "census, windows with unmapped pages ({}): {} MB the title's views show in {} runs, {} MB private committed, {} MB nothing ({} MB before the first page shown, {} MB after the last)",
+        holes.4,
+        holes.0 >> 20,
+        holes.3,
+        holes.1 >> 20,
+        holes.2 >> 20,
+        holes.5 >> 20,
+        holes.6 >> 20
+    ));
     for (name, tally) in [("title buffers", buffers), ("windows outside buffers", windows)] {
         let all = tally.0.iter().fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
         lines.push(format!("census, {name}: {} of {} MB", all.0, all.1 >> 20));

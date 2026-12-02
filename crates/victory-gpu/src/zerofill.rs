@@ -60,6 +60,12 @@ type Set = unsafe extern "system-unwind" fn(*mut u8, i32, usize) -> *mut u8;
 /// they were not plain private memory, were guarded, had a host copy or a
 /// staging buffer over them, a kernel write into them; resets refused.
 static SEEN: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+/// Bytes of the runs left alone, by why ([`ours_to_clear`]): not plain private memory, guarded,
+/// a copy or staging of ours, a kernel write.
+static WHY_BYTES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// The last pass over the title's allocations: bytes allocated, in memory, in memory and zero in
+/// blocks wholly in memory, in memory and zero in blocks partly in memory (pages).
+static LAST: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Passes of [`reclaim`] and their milliseconds in all.
 static RECLAIM: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -99,6 +105,41 @@ unsafe extern "system-unwind" fn fill(to: *mut u8, byte: i32, n: usize) -> *mut 
 
 /// The title's own allocations: first byte to past the last.
 static TITLE: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+
+/// For the memory line: who made the allocation at `at`, if known: " (title)" for the title's
+/// `XMemVirtualAlloc`s (while [`mode`] is 2), else what the layer knows of it.
+pub(crate) fn owner_of(at: usize, len: usize) -> String {
+    let title = TITLE.lock().unwrap_or_else(|e| e.into_inner());
+    if title.range(..=at).next_back().is_some_and(|(_, &end)| end > at) {
+        return " (title)".to_owned();
+    }
+    drop(title);
+    let (n, bytes) = crate::shadow::host_sides_in(at, len);
+    if n > 0 {
+        return format!(" ({n} host copies, {} MB)", bytes >> 20);
+    }
+    // Else what the system says of its pages: the protection of its first region, and of 256
+    // pages spread over it how many are in memory, locked (the card's driver locks what it shares
+    // with the card), shared.
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: plain data filled in by the query.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer of the right size.
+    unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+    let step = (len / 256).max(PAGE) / PAGE * PAGE;
+    let mut asked: Vec<[usize; 2]> = (at..at + len).step_by(step).take(256).map(|p| [p, 0]).collect();
+    // SAFETY: our own process; two words an entry, as the call fills them.
+    unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), asked.as_mut_ptr().cast(), (asked.len() * 16) as u32) };
+    let valid = asked.iter().filter(|a| a[1] & 1 != 0).count();
+    let locked = asked.iter().filter(|a| a[1] & 1 != 0 && a[1] >> 22 & 1 != 0).count();
+    let shared = asked.iter().filter(|a| a[1] & 1 != 0 && a[1] >> 15 & 1 != 0).count();
+    format!(
+        " (protect {:#x}, alloc protect {:#x}, type {:#x}; of {}: in memory {valid}, locked {locked}, shared {shared})",
+        info.Protect, info.AllocationProtect, info.Type, asked.len()
+    )
+}
 
 /// The title allocated (reserved or committed) `[at, at + len)` with
 /// `XMemVirtualAlloc`.
@@ -171,11 +212,13 @@ fn reclaim() {
     let allocations: Vec<(usize, usize)> =
         TITLE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(&s, &e)| (s, e)).collect();
     let mut given = 0u64;
+    let mut last_pass = [0u64; 4];
     for (start, end) in allocations {
         let (mut block, last) = (start.next_multiple_of(BLOCK), end / BLOCK * BLOCK);
+        last_pass[0] += (last.saturating_sub(block)) as u64;
         while block < last {
             let first = block;
-            while block < last && block - first < STEP && zero_in_memory(block, BLOCK) {
+            while block < last && block - first < STEP && zero_in_memory_counted(block, BLOCK, &mut last_pass) {
                 block += BLOCK;
             }
             if block > first {
@@ -186,12 +229,39 @@ fn reclaim() {
         }
     }
     SEEN[4].fetch_add(given, Relaxed);
+    for (slot, v) in LAST.iter().zip(last_pass) {
+        slot.store(v, Relaxed);
+    }
     RECLAIM[0].fetch_add(1, Relaxed);
     RECLAIM[1].fetch_add(began.elapsed().as_millis() as u64, Relaxed);
 }
 
+/// [`zero_in_memory`], counting into `last` (see [`LAST`]) the bytes in memory, and the zero
+/// bytes in memory of a block wholly in memory or, page by page, of one partly in memory.
+fn zero_in_memory_counted(at: usize, len: usize, last: &mut [u64; 4]) -> bool {
+    use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut asked: Vec<[usize; 2]> = (at..at + len).step_by(PAGE).map(|p| [p, 0]).collect();
+    // SAFETY: our own process; two words an entry, as the call fills them.
+    if unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), asked.as_mut_ptr().cast(), (asked.len() * 16) as u32) } == 0 {
+        return false;
+    }
+    let valid: Vec<usize> = asked.iter().filter(|a| a[1] & 1 != 0).map(|a| a[0]).collect();
+    last[1] += (valid.len() * PAGE) as u64;
+    if valid.len() == asked.len() {
+        let zero = all_zero(at, len);
+        if zero {
+            last[2] += len as u64;
+        }
+        return zero;
+    }
+    last[3] += valid.iter().filter(|&&p| all_zero(p, PAGE)).count() as u64 * PAGE as u64;
+    false
+}
+
 /// Whether every page of `[at, at + len)` is committed, in memory and all
 /// zero (asked without bringing anything in).
+#[cfg(test)]
 fn zero_in_memory(at: usize, len: usize) -> bool {
     use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -266,12 +336,14 @@ fn ours_to_clear(at: usize, len: usize) -> bool {
             || info.Protect != PAGE_READWRITE
         {
             SEEN[5].fetch_add(1, Relaxed);
+        WHY_BYTES[0].fetch_add(len as u64, Relaxed);
             return false;
         }
         p = (info.BaseAddress as usize).saturating_add(info.RegionSize);
     }
     if crate::watch::guards_any(at, len) {
         SEEN[6].fetch_add(1, Relaxed);
+        WHY_BYTES[1].fetch_add(len as u64, Relaxed);
         return false;
     }
     // (Copies of ours over it only if something of ours may write it: copy-back lands into copies
@@ -280,10 +352,12 @@ fn ours_to_clear(at: usize, len: usize) -> bool {
         || crate::texture::staged_over(at, len)
     {
         SEEN[7].fetch_add(1, Relaxed);
+        WHY_BYTES[2].fetch_add(len as u64, Relaxed);
         return false;
     }
     if crate::watch::kernel_writes_over(at, len) || pending_over(at, len) {
         SEEN[8].fetch_add(1, Relaxed);
+        WHY_BYTES[3].fetch_add(len as u64, Relaxed);
         return false;
     }
     true
@@ -381,6 +455,12 @@ pub(crate) fn line() {
         s[7],
         s[8],
         s[9]
+    );
+    let w: Vec<u64> = WHY_BYTES.iter().map(|s| s.load(Relaxed) >> 20).collect();
+    let l: Vec<u64> = LAST.iter().map(|s| s.load(Relaxed) >> 20).collect();
+    tracing::info!(
+        "the title's zero memory, the last pass: {} MB of the title's allocations, {} MB in memory, of it zero {} MB in blocks wholly in          memory and {} MB in pages of blocks partly in memory; left alone since the start (MB): {} not plain private memory, {} guarded,          {} with a copy or staging of ours, {} under a kernel write",
+        l[0], l[1], l[2], l[3], w[0], w[1], w[2], w[3]
     );
 }
 

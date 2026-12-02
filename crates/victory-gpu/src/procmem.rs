@@ -265,21 +265,79 @@ fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PROCESS_MEMORY").is_none_or(|v| v != "0"))
 }
 
+unsafe extern "C" {
+    /// mimalloc's statistics, written out a line at a time through `out`.
+    fn mi_stats_print_out(out: Option<unsafe extern "C" fn(*const std::ffi::c_char, *mut std::ffi::c_void)>, arg: *mut std::ffi::c_void);
+}
+
+/// [`mi_stats_print_out`]'s writer: the text gathered in the `String` at `arg`.
+unsafe extern "C" fn stats_out(text: *const std::ffi::c_char, arg: *mut std::ffi::c_void) {
+    // SAFETY: mimalloc hands a C string and the `arg` given below, a live `String`.
+    let (text, into) = unsafe { (std::ffi::CStr::from_ptr(text), &mut *arg.cast::<String>()) };
+    into.push_str(&text.to_string_lossy());
+}
+
+/// mimalloc's statistics in the log, a line each (`VICTORY_MI_STATS=1`, once a minute from a
+/// thread of its own).
+fn stats_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MI_STATS").is_some_and(|v| v == "1"))
+}
+
+fn log_stats() {
+    let mut text = String::new();
+    // SAFETY: the writer above, and a live `String` for it.
+    unsafe { mi_stats_print_out(Some(stats_out), (&raw mut text).cast()) };
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        tracing::info!("allocator: {line}");
+    }
+}
+
+/// Starts the thread that logs the allocator's statistics ([`stats_on`]).
+fn start_collect() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    if !stats_on() {
+        return;
+    }
+    ONCE.call_once(|| {
+        let _ = std::thread::Builder::new().name("victory-mi-stats".into()).spawn(|| {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(60));
+                log_stats();
+            }
+        });
+    });
+}
+
 /// Starts the line on a thread of its own; called with the frame-rate
 /// line's five-second part. A walk still running when the next is due is
 /// not doubled.
 pub(crate) fn line() {
     crate::zerofill::line();
+    start_collect();
     static WALKING: AtomicBool = AtomicBool::new(false);
     if !on() || WALKING.swap(true, Relaxed) {
         return;
     }
-    let started = std::thread::Builder::new().name("victory-process-memory".into()).spawn(|| {
-        crate::threadcensus::line();
-        log();
-        WALKING.store(false, Relaxed);
+    // One thread for the life of the process, woken for each line: a thread made and ended every
+    // five seconds left the allocator's pages it had used abandoned (mimalloc: 70 of 228 threads
+    // ended by 250 s, 2.9 K of its 6 K pages abandoned).
+    static WAKE: std::sync::OnceLock<std::sync::mpsc::SyncSender<()>> = std::sync::OnceLock::new();
+    let wake = WAKE.get_or_init(|| {
+        let (send, receive) = std::sync::mpsc::sync_channel::<()>(1);
+        let started = std::thread::Builder::new().name("victory-process-memory".into()).spawn(move || {
+            while receive.recv().is_ok() {
+                crate::threadcensus::line();
+                log();
+                WALKING.store(false, Relaxed);
+            }
+        });
+        if started.is_err() {
+            tracing::warn!("the process memory line's thread could not be started");
+        }
+        send
     });
-    if started.is_err() {
+    if wake.try_send(()).is_err() {
         WALKING.store(false, Relaxed);
     }
 }
@@ -372,7 +430,7 @@ fn log() {
         mb(census.bands[0][1]),
         mb(census.bands[1][0]),
         mb(census.bands[1][1]),
-        census.window_allocations.iter().map(|&(at, b)| format!("{at:#x} {} MB", mb(b))).collect::<Vec<_>>().join(", "),
+        census.window_allocations.iter().map(|&(at, b)| format!("{at:#x} {} MB{}", mb(b), crate::zerofill::owner_of(at, b as usize))).collect::<Vec<_>>().join(", "),
         mb(census.bands[2][0]),
         mb(census.bands[2][1]),
     );
