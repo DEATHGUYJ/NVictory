@@ -489,6 +489,9 @@ fn direct(
     on && (word(written) && shared(read) || shared(written) && word(read))
 }
 
+/// Alias copies recorded since the start ([`alias`]): through a buffer, straight across.
+pub(crate) static ALIAS_COPIES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// The copy buffers of [`alias`], by the placed view's texture.
 static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
 
@@ -652,6 +655,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     };
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));
+    ALIAS_COPIES[usize::from(through.buffer.is_none())].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let Some(buffer) = &through.buffer else {
         for index in 0..through.parts.len() {
             // SAFETY: an open list and live textures whose formats the

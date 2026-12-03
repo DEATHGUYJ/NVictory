@@ -415,6 +415,21 @@ fn log() {
         .map(|&(at, b, k)| format!("{at:#x} {} MB {}", mb(b), if k == Kind::Private { "private" } else { "mapped" }))
         .collect();
     let remaps = remaps_since();
+    let remaps = format!(
+        "{remaps}; alias copies since the start {} through a buffer, {} straight across; frames {}; buffers made where the frame waits since the start: scratch chunks {} ({} MB), one-shot scratch {} ({} MB), placed constants {}; scratch misses by kind [first, 4 MiB, other] x [wb, wc, shared] {:?}, chunks freed {}, spare {} MB in {}",
+        crate::texture::ALIAS_COPIES[0].load(Relaxed),
+        crate::texture::ALIAS_COPIES[1].load(Relaxed),
+        crate::queue::presented(),
+        crate::host::MADE_BY[0].load(Relaxed),
+        crate::host::MADE_BY[1].load(Relaxed) >> 20,
+        crate::host::MADE_BY[2].load(Relaxed),
+        crate::host::MADE_BY[3].load(Relaxed) >> 20,
+        crate::host::MADE_BY[4].load(Relaxed),
+        crate::host::MISSED.iter().map(|k| k.iter().map(|n| n.load(Relaxed)).collect::<Vec<_>>()).collect::<Vec<_>>(),
+        crate::host::CHUNKS_FREED.load(Relaxed),
+        crate::host::spare_bytes().0 >> 20,
+        crate::host::spare_bytes().1
+    );
     let kinds = {
         let k = crate::shadow::live_kinds();
         format!(

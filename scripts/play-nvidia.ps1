@@ -167,6 +167,11 @@ $settings = @{
     # translation 220/225 against 271 ms a frame (all threads), list threads 3.4 against 3.7 cores, fps 19.5/18.7
     # against 18.0; picture the same. '0' in -More: as before.
     VICTORY_TABLE_SAME = '1'
+    # The title's 57 alias copies a frame (a texture written as R32_UINT and read as R9G9B9E5) go straight across instead
+    # of through a buffer (VICTORY_ALIAS_DIRECT=1): Series X in the house, the card 34.3 against 35.5 ms a frame, picture
+    # the same. Placed constants' card buffers come from the pool of device-local scratch buffers (VICTORY_PLACED_POOL=1,
+    # 2.1 made a frame before), and the spare scratch chunks' limit counts the spares alone (VICTORY_SPARE_HELD=0).
+    VICTORY_ALIAS_DIRECT = '1'; VICTORY_PLACED_POOL = '1'; VICTORY_SPARE_HELD = '0'
     # Shader writes into big write-combined copies stay on the card (-5 ms a frame)
     VICTORY_WC_NO_BACK = '1'; VICTORY_WC_NO_BACK_MIN_KB = '1024'
     # The title's page-mapping copies kept without Windows views (no cutscene freezes at scene cuts)

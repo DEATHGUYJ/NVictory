@@ -3614,6 +3614,14 @@ fn take_chunk(host: &Host, size: u64, wb: bool) -> Option<(Chunk, u64)> {
 }
 
 /// [`take_chunk`], from the shared-memory pool ([`SPARE_SHARED`]) with `shared`.
+/// Buffers made where the frame waits (the census of what makes them, for the memory line): list
+/// scratch chunks the spare pool had none of (count, bytes), one-shot scratch over 4 MiB (count,
+/// bytes), placed constants' card buffers (count).
+pub(crate) static MISSED: [[std::sync::atomic::AtomicU64; 3]; 3] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; 3];
+/// Scratch chunks given back that the spare pool did not take (freed), since the start.
+pub(crate) static CHUNKS_FREED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static MADE_BY: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
 fn take_chunk_kind(host: &Host, size: u64, wb: bool, shared: bool) -> Option<(Chunk, u64)> {
     let pool = if shared { &SPARE_SHARED } else { &SPARE };
     if scratch_pool() {
@@ -3630,6 +3638,15 @@ fn take_chunk_kind(host: &Host, size: u64, wb: bool, shared: bool) -> Option<(Ch
             return Some((chunk, size));
         }
     }
+    MADE_BY[0].fetch_add(1, Ordering::Relaxed);
+    MADE_BY[1].fetch_add(size, Ordering::Relaxed);
+    // By kind: [256 KiB first chunks, 4 MiB, other] x [write-back, write-combined, shared].
+    MISSED[usize::from(size != SCRATCH_FIRST) + usize::from(size != SCRATCH_FIRST && size != SCRATCH_CHUNK)][if shared {
+        2
+    } else {
+        usize::from(!wb)
+    }]
+    .fetch_add(1, Ordering::Relaxed);
     let (buffer, data, actual_wb) = if shared {
         let (b, d) = host.shared_buffer(size)?;
         (b, d, false)
@@ -3675,6 +3692,24 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     give_chunks_to(chunks, false);
 }
 
+/// The spare scratch chunks' bytes and count, for the memory line.
+pub(crate) fn spare_bytes() -> (u64, usize) {
+    let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    (spare.bytes, spare.kept.len())
+}
+
+/// Whether the chunks lists hold count against the spare pool's limit when a chunk is given
+/// back ([`give_chunks_to`]; `VICTORY_SPARE_HELD=0`: the limit is of the spare chunks alone).
+///
+/// On a PC of 32 GiB or less the limit is [`SPARE_MOST`] (128 MiB), and the lists of a frame in
+/// the house (Series X) hold about 150 MB of chunks: almost every chunk given back was freed,
+/// and made again for the next list, 3.1 a frame (`CreateCommittedResource` on the list threads,
+/// under the card driver's lock that the other list threads then wait for).
+fn spare_held() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SPARE_HELD").is_none_or(|v| v != "0"))
+}
+
 fn give_chunks_to(chunks: Vec<(Chunk, u64)>, shared: bool) {
     if chunks.is_empty() {
         return;
@@ -3690,7 +3725,9 @@ fn give_chunks_to(chunks: Vec<(Chunk, u64)>, shared: bool) {
                 } else {
                     SPARE_MOST
                 };
-                let other = ALIVE[4].load(Ordering::Relaxed).saturating_sub(spare.bytes);
+                // The chunks lists hold count against the limit, unless `spare_held` says not:
+                // then the limit is of the spare chunks alone.
+                let other = if spare_held() { ALIVE[4].load(Ordering::Relaxed).saturating_sub(spare.bytes) } else { 0 };
                 spare.give(chunk, size, limit.saturating_sub(other))
             } else {
                 Some(chunk)
@@ -3703,6 +3740,7 @@ fn give_chunks_to(chunks: Vec<(Chunk, u64)>, shared: bool) {
                 Some(chunk) => {
                     ALIVE[1].fetch_sub(1, Ordering::Relaxed);
                     ALIVE[2].fetch_sub(size, Ordering::Relaxed);
+                    CHUNKS_FREED.fetch_add(1, Ordering::Relaxed);
                     freed.push(chunk);
                 }
             }
@@ -4702,7 +4740,12 @@ impl Deferred {
         give_chunks(std::mem::take(&mut self.plane_uploads));
         give_uploads(std::mem::take(&mut self.pooled));
         // As on drop: the list's device-local scratch buffers go back to
-        // the pool (`uav_pool`).
+        // the pool (`uav_pool`); with `placed_pool`, its placed constants' buffer too.
+        if placed_pool()
+            && let Some((buffer, cap, _)) = self.placed_cbv.take()
+        {
+            self.retired_uavs.push((buffer, cap));
+        }
         let mut uavs = std::mem::take(&mut self.retired_uavs);
         uavs.append(&mut self.between_uavs);
         uav_pool::retire_uavs(uavs);
@@ -4732,6 +4775,15 @@ impl Deferred {
         self.placed_cbv = None;
         self.held.clear();
     }
+}
+
+/// Whether the card buffers of placed constants ([`HostList::place_constant`]) come from the
+/// pool of device-local scratch buffers and go back to it when the list is reset
+/// (`VICTORY_PLACED_POOL=1`; off: one made for each list that needs one, 2.1 a frame in the
+/// house on Series X, each a `CreateCommittedResource` and a `MakeResident` on a list thread).
+pub(crate) fn placed_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_POOL").is_some_and(|v| v == "1"))
 }
 
 impl Drop for Deferred {
@@ -12527,6 +12579,8 @@ impl HostList {
         if len > SCRATCH_CHUNK {
             drop(s);
             // One-shot streaming allocation (>4 MiB): stay write-combined for upload scratch to avoid L3 eviction.
+            MADE_BY[2].fetch_add(1, Ordering::Relaxed);
+            MADE_BY[3].fetch_add(len, Ordering::Relaxed);
             let (buffer, data) = if shared { host.shared_buffer(len)? } else { host.upload_buffer(len)? };
             name(&buffer, || format!("list {}scratch {len:#x}", if shared { "shared " } else { "" }));
             // SAFETY: a live buffer.

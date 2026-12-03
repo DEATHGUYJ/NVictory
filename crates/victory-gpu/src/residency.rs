@@ -301,8 +301,13 @@ fn scaled_default_with(small_ram: bool, found: Option<u64>, small: u64, large: u
 
 /// The PC's free memory (bytes) at or under which pressure starts, and over
 /// which it clears: 3 and 5 GiB on a PC with under 24 GiB of RAM, as before;
-/// on a larger one 2 and 3 GiB (`VICTORY_PRESSURE_GB=<start>,<clear>` sets
-/// them). Free memory as the system counts it holds the standby list (pages
+/// on a larger one 0.75 and 1.25 GiB (`VICTORY_PRESSURE_GB=<start>,<clear>` sets
+/// them). With 2 and 3 GiB a 32 GB PC in the house (Series X) went into pressure
+/// at 2.0 GB free and stayed (1.3-1.7 GB free from then on): every second the
+/// spare scratch chunks went down to their floor and the next lists made them
+/// again, 2.6 `CreateCommittedResource` a frame on the list threads under the
+/// card driver's lock. With these: 0.1 a frame, fps 19.6 / 19.1 against 18.8-19.0,
+/// frames over 100 ms 0.5-0.7 % against 1.0-2.2 %, the PC's free memory the same. Free memory as the system counts it holds the standby list (pages
 /// it can take back at once): on a 32 GB PC running the title it stands near
 /// 4.4 GB, so one dip under 3 GB (prologue's cutscene, 2026-12-01) held the
 /// layer in pressure for the rest of the session with 5 GB to clear it
@@ -316,7 +321,7 @@ fn physical_lines() -> (u64, u64) {
             let (a, b) = (a.trim().parse::<f64>().ok()?, b.trim().parse::<f64>().ok()?);
             (a > 0.0 && b >= a).then_some(((a * GIB as f64) as u64, (b * GIB as f64) as u64))
         });
-        let lines = asked.unwrap_or(if small_host_ram() { (3 * GIB, 5 * GIB) } else { (2 * GIB, 3 * GIB) });
+        let lines = asked.unwrap_or(if small_host_ram() { (3 * GIB, 5 * GIB) } else { (3 * GIB / 4, 5 * GIB / 4) });
         tracing::info!(start_mib = lines.0 >> 20, clear_mib = lines.1 >> 20, "host memory pressure lines (VICTORY_PRESSURE_GB)");
         lines
     })

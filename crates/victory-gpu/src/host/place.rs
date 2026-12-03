@@ -708,8 +708,14 @@ impl HostList {
             (from, slot)
         };
         if cbv_slot.is_none() {
-            let cap = alloc.max(64 << 10);
-            let buf = host.uav_buffer(cap)?;
+            let pooled = super::placed_pool();
+            let cap = if pooled { super::uav_pool::uav_bucket_size(alloc.max(64 << 10)) } else { alloc.max(64 << 10) };
+            let buf = if pooled {
+                super::uav_pool::take_uav(host, cap)?
+            } else {
+                crate::host::MADE_BY[4].fetch_add(1, Ordering::Relaxed);
+                host.uav_buffer(cap)?
+            };
             name(&buf, || "placed constants on the card".into());
             let old = {
                 let mut deferred = self.deferred();
@@ -727,7 +733,13 @@ impl HostList {
                 }
             };
             if let Some(old) = old {
-                self.keep(&old);
+                // With the pool: back to it at the list's reset, as the last one is.
+                if pooled {
+                    let width = super::uav_pool::uav_bucket_size(64 << 10).max(unsafe { old.GetDesc() }.Width);
+                    self.deferred().retired_uavs.push((old, width));
+                } else {
+                    self.keep(&old);
+                }
             }
         }
         let (cbv_buf, at, was_used) = cbv_slot?;
