@@ -416,9 +416,10 @@ fn log() {
         .collect();
     let remaps = remaps_since();
     let remaps = format!(
-        "{remaps}; alias copies since the start {} through a buffer, {} straight across; frames {}; buffers made where the frame waits since the start: scratch chunks {} ({} MB), one-shot scratch {} ({} MB), placed constants {}; scratch misses by kind [first, 4 MiB, other] x [wb, wc, shared] {:?}, chunks freed {}, spare {} MB in {}",
+        "{remaps}; alias copies since the start {} through a buffer, {} straight across; indirect batches opened {}; frames {}; buffers made where the frame waits since the start: scratch chunks {} ({} MB), one-shot scratch {} ({} MB), placed constants {}; scratch misses by kind [first, 4 MiB, other] x [wb, wc, shared] {:?}, chunks freed {}, spare {} MB in {}",
         crate::texture::ALIAS_COPIES[0].load(Relaxed),
         crate::texture::ALIAS_COPIES[1].load(Relaxed),
+        crate::draw::BATCH_OPENS.load(Relaxed),
         crate::queue::presented(),
         crate::host::MADE_BY[0].load(Relaxed),
         crate::host::MADE_BY[1].load(Relaxed) >> 20,

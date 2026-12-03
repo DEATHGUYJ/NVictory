@@ -592,6 +592,10 @@ pub(crate) fn quiet_waits() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_QUIET_WAITS").is_some_and(|v| v == "1"))
 }
 
+/// Batches of indirect records opened since the start: each a clamp pass on the card, and a
+/// pipeline and root signature to set again for the next draw.
+pub(crate) static BATCH_OPENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The records clamped by the pass opened last ([`batches`]).
 struct Batch {
     table: crate::indirect::batch::Table,
@@ -6938,6 +6942,7 @@ impl State {
         self.host_roots[1] = 0;
         let at = table.place(id, offset, kind)?;
         self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false, anywhere: false });
+        BATCH_OPENS.fetch_add(1, Ordering::Relaxed);
         if batches() == 3 {
             list.batch_opened();
         }
