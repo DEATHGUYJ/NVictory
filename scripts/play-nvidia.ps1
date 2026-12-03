@@ -154,7 +154,9 @@ $settings = @{
     # +1.6 % and +1.2 % frame time, the echo +1.2 % and +0.7 %, on against off.
     # A page taken again is copied whole, not only the 4 KiB parts written since (VICTORY_TAKE_PARTS=0, as before it):
     # the same two kinds of A/B run, +1.1 % and +1.25 % frame time with the parts.
-    VICTORY_GUARD_REST = '0'; VICTORY_LAND_ECHO = '0'; VICTORY_TAKE_PARTS = '0'
+    # At the heap's once-a-frame flush the write watch is asked for all its refreshes, not sifted on all threads first
+    # (VICTORY_FLUSH_SIFT=0, as before it): +1.26 % and +0.99 % frame time with the sift.
+    VICTORY_GUARD_REST = '0'; VICTORY_LAND_ECHO = '0'; VICTORY_TAKE_PARTS = '0'; VICTORY_FLUSH_SIFT = '0'
     # Big copies in the card's memory brought up to date by the card itself, from the title's own pages (docs/gpu-pull.md):
     # one 174 MB buffer was 44 % of all CPU copying. RTX 3080, three runs each idle in the world: 25.5 against 24.6 fps,
     # frames over 50 ms 13 against 18 %; the cutscene the same. -More @{VICTORY_GPU_PULL='0'} turns it off.

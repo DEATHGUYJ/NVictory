@@ -158,6 +158,8 @@ pub(super) struct Memory {
     /// While a submission has it, not the spares: the bytes its request
     /// needed, at the size made for it ([`IN_USE`]).
     lent: Option<u64>,
+    /// In the card's memory ([`on_card`]).
+    card: bool,
 }
 
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
@@ -494,11 +496,11 @@ fn let_go(going: Vec<Memory>) {
 /// card-1), so it is a loss while the card waits for that thread: off by
 /// default.
 fn on_card() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
     // Unset: off, also when the shared budget is small. On a 16 GB PC the
     // automatic setting cost 7-8% (issue 3965): filling card memory through
     // the bus holds the submitting thread, which the card waits for.
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_BAR").is_some_and(|v| v == "1"))
+    // (`VICTORY_AB` can flip it: it decides where new send memory is made.)
+    crate::asked_for!("VICTORY_SEND_BAR")
 }
 
 /// Whether submission send buffers use CPU write-back (`L0`) memory instead of
@@ -542,13 +544,17 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     let need = made_for(size);
     let taken = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        fit(spare.iter().map(|m| m.size), size).map(|i| spare.swap_remove(i))
+        // (Of the kind asked for now: [`on_card`] can change while the title runs.)
+        let card = on_card();
+        let sizes: Vec<u64> = spare.iter().map(|m| if m.card == card { m.size } else { 0 }).collect();
+        fit(sizes.into_iter(), size).map(|i| spare.swap_remove(i))
     };
     let mut memory = match taken {
         Some(memory) => memory,
         None => {
             let size = need;
             let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
+            let card = mapped.is_some();
             let (buffer, data) = match mapped {
                 Some(made) => made,
                 None => {
@@ -564,6 +570,7 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
                 data: data as usize,
                 size,
                 lent: None,
+                card,
             }
         }
     };
