@@ -249,6 +249,8 @@ mod watch;
 mod texback;
 #[cfg(windows)]
 pub mod zerofill;
+#[cfg(windows)]
+mod profiler;
 
 #[cfg(windows)]
 pub use host::on_failure;

@@ -95,6 +95,14 @@ struct Meter {
     /// not written since (its list never ran) still holds that, and is
     /// not counted again.
     seen: Vec<(u64, u64)>,
+    /// Since the last table: every list's begin and end (in the queue's ticks), for how much of
+    /// the card's time from the first to the last is covered by lists, and the gaps between them
+    /// ([`coverage`]).
+    spans: Vec<(u64, u64)>,
+    /// By pair: the title queue's kind its list was submitted from, plus one (0: not known), as
+    /// [`tag`] says; and since the last frame-rate line, microseconds and lists by that.
+    tags: Vec<u8>,
+    by_tag: [(u64, u64); 4],
 }
 
 // SAFETY: host objects (free-threaded) and a mapping only read, behind a lock.
@@ -161,6 +169,9 @@ fn make() -> Option<Meter> {
             by_pipeline: Default::default(),
             frames: 0,
             seen: vec![(0, 0); PAIRS as usize],
+            spans: Vec::new(),
+            tags: vec![0; PAIRS as usize],
+            by_tag: [(0, 0); 4],
         })
     }
 }
@@ -185,6 +196,35 @@ pub(crate) fn line(frames: f64) {
         ms(check_us),
         checks as f64 / frames
     );
+    let by_tag = {
+        let mut meter = METER.lock().unwrap_or_else(|e| e.into_inner());
+        match meter.as_mut() {
+            Some(Some(m)) => std::mem::take(&mut m.by_tag),
+            _ => [(0, 0); 4],
+        }
+    };
+    tracing::info!(
+        "the card's time per frame in the title's lists by the title queue they came from: not known or ours {:.1} ms in {:.1},          kind 0 (direct) {:.1} ms in {:.1}, kind 1 {:.1} ms in {:.1}, kind 2 (compute) and up {:.1} ms in {:.1}",
+        ms(by_tag[0].0),
+        by_tag[0].1 as f64 / frames,
+        ms(by_tag[1].0),
+        by_tag[1].1 as f64 / frames,
+        ms(by_tag[2].0),
+        by_tag[2].1 as f64 / frames,
+        ms(by_tag[3].0),
+        by_tag[3].1 as f64 / frames
+    );
+}
+
+/// The list timed by `span` was submitted from a title queue of `kind` (`None`: ours or not known).
+pub(crate) fn tag(span: Span, kind: Option<u32>) {
+    if span.0 >= PAIRS {
+        return;
+    }
+    let mut meter = METER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(Some(m)) = meter.as_mut() {
+        m.tags[span.0 as usize] = kind.map_or(0, |k| (k + 1).min(3) as u8);
+    }
 }
 
 /// A list of `kind` begins here: the first timestamp of a pair.
@@ -317,6 +357,9 @@ pub(crate) fn collect() {
             continue;
         }
         let us = micros(begin, end, m.frequency);
+        if us > 0 && !matches!(kind, Kind::Pipeline) && m.spans.len() < 1 << 20 {
+            m.spans.push((begin, end));
+        }
         match kind {
             Kind::Sync => {
                 TOTALS[0].fetch_add(us, Relaxed);
@@ -329,6 +372,9 @@ pub(crate) fn collect() {
             Kind::Lists => {
                 TOTALS[4].fetch_add(us, Relaxed);
                 TOTALS[5].fetch_add(1, Relaxed);
+                let tag = usize::from(std::mem::take(&mut m.tags[pair as usize]).min(3));
+                m.by_tag[tag].0 += us;
+                m.by_tag[tag].1 += 1;
                 if let Some(name) = m.names.remove(&pair) {
                     let e = m.by_name.entry(name).or_insert((0, 0));
                     e.0 += 1;
@@ -347,6 +393,7 @@ pub(crate) fn collect() {
     m.frames += 1;
     if m.frames >= 256 {
         let frames = m.frames as f64;
+        coverage(&mut m.spans, m.frequency, frames);
         let mut table: Vec<(String, (u64, u64))> = m.by_name.drain().collect();
         table.sort_by_key(|&(_, (_, us))| std::cmp::Reverse(us));
         let all: u64 = table.iter().map(|&(_, (_, us))| us).sum();
@@ -382,6 +429,55 @@ pub(crate) fn collect() {
         }
         m.frames = 0;
     }
+}
+
+/// Of the lists' begins and ends since the last table: from the first begin to the last end, how
+/// much the lists cover (overlaps counted once) and the gaps between them by size, per frame. A
+/// gap is the card between two lists: idle with nothing of ours queued, or with work queued that
+/// is not in a list (a submission's start, a wait for a fence).
+fn coverage(spans: &mut Vec<(u64, u64)>, frequency: u64, frames: f64) {
+    if spans.len() < 2 || frequency == 0 {
+        spans.clear();
+        return;
+    }
+    spans.sort_unstable();
+    let us = |ticks: u64| ticks as f64 * 1e6 / frequency as f64;
+    const EDGES: [f64; 6] = [5.0, 20.0, 100.0, 500.0, 2000.0, f64::MAX];
+    let mut gaps = [(0u64, 0f64); 6];
+    let (mut covered, mut at) = (0f64, spans[0]);
+    for &(b, e) in spans.iter().skip(1) {
+        if b <= at.1 {
+            at.1 = at.1.max(e);
+            continue;
+        }
+        covered += us(at.1 - at.0);
+        let gap = us(b - at.1);
+        // (A gap of more than a second: the card's clock went on with nothing of ours; not counted.)
+        if gap < 1e6 {
+            let k = EDGES.iter().position(|&edge| gap < edge).unwrap_or(5);
+            gaps[k].0 += 1;
+            gaps[k].1 += gap;
+        }
+        at = (b, e);
+    }
+    covered += us(at.1 - at.0);
+    let span = us(spans.last().map_or(0, |s| s.1).max(at.1) - spans[0].0);
+    let all: f64 = gaps.iter().map(|g| g.1).sum();
+    let names = ["<5 us", "5-20", "20-100", "100-500", "0.5-2 ms", ">2 ms"];
+    let parts: Vec<String> = gaps
+        .iter()
+        .zip(names)
+        .map(|(&(n, t), name)| format!("{name}: {:.1} a frame, {:.2} ms", n as f64 / frames, t / 1e3 / frames))
+        .collect();
+    tracing::info!(
+        "the card's lists over {frames:.0} frames, per frame: {:.1} ms covered by lists of {:.1} ms from the first to the last ({:.0} %), {:.1} ms in gaps between them; gaps by size: {}",
+        covered / 1e3 / frames,
+        span / 1e3 / frames,
+        100.0 * covered / span.max(1.0),
+        all / 1e3 / frames,
+        parts.join(", ")
+    );
+    spans.clear();
 }
 
 #[cfg(test)]

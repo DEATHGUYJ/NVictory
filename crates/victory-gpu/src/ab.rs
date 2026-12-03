@@ -72,6 +72,8 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
     let Some(asked) = asked() else {
         return;
     };
+    static BURNERS: std::sync::Once = std::sync::Once::new();
+    BURNERS.call_once(|| start_burners(asked));
     static PHASE: Mutex<Option<Phase>> = Mutex::new(None);
     let now = std::time::Instant::now();
     let drawn = crate::draw::drawn();
@@ -118,6 +120,45 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
     for (n, switch) in asked.switches.iter().enumerate() {
         if was >> n & 1 != will >> n & 1 {
             hooks.iter().for_each(|hook| hook(switch, will >> n & 1 != 0));
+        }
+    }
+}
+
+/// `VICTORY_AB` naming `VICTORY_BURN<n>`: n threads of ours at normal priority that keep a
+/// processor busy with arithmetic while that switch is on (and sleep while it is off), to measure
+/// what a processor taken from the title and the layer costs the frame.
+fn start_burners(asked: &Asked) {
+    for (bit, switch) in asked.switches.iter().enumerate() {
+        let Some(threads) = switch.strip_prefix("VICTORY_BURN").and_then(|n| n.parse::<u32>().ok()) else {
+            continue;
+        };
+        for n in 0..threads {
+            let bit = bit as u32;
+            let _ = std::thread::Builder::new().name(format!("victory-burn-{bit}-{n}")).spawn(move || {
+                // At the priority asked (`VICTORY_BURN_PRIORITY`, -2 to 2; 0 if unset): the title's
+                // busiest workers and our list threads run at 2.
+                let priority = std::env::var("VICTORY_BURN_PRIORITY").ok().and_then(|p| p.parse::<i32>().ok()).unwrap_or(0).clamp(-2, 2);
+                // SAFETY: this thread's own pseudo-handle.
+                unsafe {
+                    windows_sys::Win32::System::Threading::SetThreadPriority(
+                        windows_sys::Win32::System::Threading::GetCurrentThread(),
+                        priority,
+                    );
+                }
+                let mut x = 0x9e37_79b9_7f4a_7c15u64;
+                loop {
+                    if on(bit) {
+                        let until = std::time::Instant::now() + std::time::Duration::from_millis(1);
+                        while std::time::Instant::now() < until {
+                            for _ in 0..256 {
+                                x = std::hint::black_box(x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407));
+                            }
+                        }
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                }
+            });
         }
     }
 }

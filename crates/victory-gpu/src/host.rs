@@ -927,10 +927,20 @@ fn sweep() {
     }
     #[cfg(feature = "diagnostics")]
     crate::book::check();
+    // Each part timed (`SWEEP_PARTS`): the sweep runs on the submitting thread, where the frame waits.
+    let mut part = std::time::Instant::now();
+    let mut timed = |i: usize| {
+        let us = part.elapsed().as_micros() as u64;
+        SWEEP_PARTS[i].fetch_add(us, Ordering::Relaxed);
+        SWEEP_PARTS[16 + i].fetch_max(us, Ordering::Relaxed);
+        part = std::time::Instant::now();
+    };
     crate::residency::refresh();
+    timed(0);
     // (Every sweep: the send memory in use lately, which its trim keeps.)
     send::tick();
     let pressured = crate::residency::pressured();
+    timed(1);
     if pressured {
         if idle_reclaim() {
             crate::list::trim_idle(now);
@@ -941,18 +951,45 @@ fn sweep() {
         send::trim();
         crate::texture::trim_spare_linear();
     }
+    timed(2);
     crate::shadow::trim_snapshot_pool(pressured);
+    timed(3);
     uav_pool::sweep_uav_spare();
+    timed(4);
     let video = host().and_then(|h| h.video_memory());
+    timed(5);
     crate::pool::room(video);
+    timed(6);
     memory_now(video);
+    timed(7);
     crate::pipeline::trim_library();
+    timed(8);
     crate::shadow::let_go_idle();
+    timed(9);
     crate::texture::let_go_idle();
+    timed(10);
     if !reclaimed_request {
         crate::resource::let_go_idle();
     }
+    timed(11);
+    SWEEP_PARTS[15].fetch_add(1, Ordering::Relaxed);
+    if SWEEP_PARTS[15].load(Ordering::Relaxed).is_multiple_of(10) {
+        const NAMES: [&str; 12] = [
+            "residency refresh", "send tick", "pressure trims", "snapshot pool", "uav spare", "video memory query",
+            "texture pool room", "memory line", "pipeline library", "windows let go", "staging let go", "host textures let go",
+        ];
+        let parts: Vec<String> = NAMES
+            .iter()
+            .enumerate()
+            .map(|(i, n)| format!("{n} {:.1}/{:.1}", SWEEP_PARTS[i].swap(0, Ordering::Relaxed) as f64 / 10_000.0, SWEEP_PARTS[16 + i].swap(0, Ordering::Relaxed) as f64 / 1000.0))
+            .collect();
+        tracing::info!("the once-a-second sweep on the submitting thread, last 10, ms mean/longest: {}", parts.join(", "));
+    }
 }
+
+/// The once-a-second sweep's parts ([`sweep`]): microseconds summed (0..12), the count (15), the
+/// longest (16..28).
+static SWEEP_PARTS: [std::sync::atomic::AtomicU64; 32] = [const { std::sync::atomic::AtomicU64::new(0) }; 32];
 
 /// Once a second at info: the process's committed memory and the card's
 /// memory in use (for the scene-change benchmark's table): whether they
@@ -2403,6 +2440,9 @@ pub(crate) struct HostList {
     /// The pair of timestamps its run is timed with since its last reset
     /// (`crate::cardmeter`), or none.
     meter: AtomicU32,
+    /// The pair its run was timed with, kept at its close for the submission to say which of the
+    /// title's queues it went from (`crate::cardmeter::tag`).
+    meter_closed: AtomicU32,
     /// With `crate::cardmeter::pipelines`: the pair of the pipeline bound
     /// last, open until the next one is bound or the list closes.
     pipeline_meter: AtomicU32,
@@ -8041,6 +8081,7 @@ impl Host {
                 rests: std::sync::atomic::AtomicU64::new(0),
                 _alive: Counted::new(),
                 meter: AtomicU32::new(meter),
+                meter_closed: AtomicU32::new(u32::MAX),
                 pipeline_meter: AtomicU32::new(u32::MAX),
                 #[cfg(feature = "diagnostics")]
                 notes,
@@ -10358,6 +10399,12 @@ impl Host {
         // The plan for two queues: the textures' states before the preludes
         // move them.
         let probe = two_queues::on().then(|| two_queues::probe(runs));
+        if crate::cardmeter::on() {
+            let kind = two_queues::title_kind();
+            for list in runs {
+                crate::cardmeter::tag(crate::cardmeter::Span::from_raw(list.meter_closed.load(Ordering::Relaxed)), kind);
+            }
+        }
         next("submit: the sweep");
         let behind = late && flying();
         // Before this submission counts as started: what the sweep lets go
@@ -11302,9 +11349,11 @@ impl HostList {
             self.take_coming();
         }
         crate::cardmeter::end(&self.list, crate::cardmeter::Span::from_raw(self.pipeline_meter.swap(u32::MAX, Ordering::Relaxed)));
+        let closed = self.meter.swap(u32::MAX, Ordering::Relaxed);
+        self.meter_closed.store(closed, Ordering::Relaxed);
         crate::cardmeter::end_named(
             &self.list,
-            crate::cardmeter::Span::from_raw(self.meter.swap(u32::MAX, Ordering::Relaxed)),
+            crate::cardmeter::Span::from_raw(closed),
             &self.pipelines.lock().unwrap_or_else(|e| e.into_inner()),
         );
         #[cfg(feature = "diagnostics")]

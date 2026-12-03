@@ -1056,13 +1056,12 @@ fn window_card_for(size: u64) -> Option<ID3D12Resource> {
 fn window_mapped_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
-        let big_card = host()
-            .and_then(|host| host.video_memory())
-            .is_some_and(|[budget, ..]| budget >= WINDOW_MAPPED_BIG_CARD);
+        let budget = host().and_then(|host| host.video_memory()).map_or(0, |[budget, ..]| budget);
         let unset = window_mapped_default(
             crate::residency::shared_is_small(),
             crate::residency::small_host_ram(),
-            big_card,
+            budget >= WINDOW_MAPPED_BIG_CARD,
+            budget >= WINDOW_MAPPED_MID_CARD,
         );
         std::env::var("VICTORY_WINDOWS_BAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(unset) << 20
     })
@@ -1074,6 +1073,11 @@ fn window_mapped_most() -> u64 {
 /// texture floor and card copies arrive after the windows and need the room.
 const WINDOW_MAPPED_BIG_CARD: u64 = 14 << 30;
 
+/// The card's own budget from which a host that is neither of the small ones nor has a big card
+/// puts up to 2 GiB of windows in card memory the CPU maps: 12 GB cards (an RTX 3080 12 GB reports
+/// 11,323 MB), not 8 or 10 GB ones.
+const WINDOW_MAPPED_MID_CARD: u64 = 11 << 30;
+
 /// [`window_mapped_most`] in MiB when `VICTORY_WINDOWS_BAR_MB` is unset.
 /// 4096 when the shared budget is small and card memory can be mapped; else
 /// 3072 on a small host, by itself: Windows lets a card share at most half
@@ -1083,16 +1087,23 @@ const WINDOW_MAPPED_BIG_CARD: u64 = 14 << 30;
 /// script became a shim). Else 4096 on a card with a big budget
 /// ([`WINDOW_MAPPED_BIG_CARD`]): on an RTX 5080 16 GB with 32 GB of RAM the
 /// process's shared GPU memory was 1.6-2.4 GB lower in the world and the
-/// card's own 1.9-2.2 GB higher, with the picture unchanged. Other machines
-/// keep them off, as before. An explicit
+/// card's own 1.9-2.2 GB higher, with the picture unchanged. Else 2048 on a
+/// 12 GB card ([`WINDOW_MAPPED_MID_CARD`]): on an RTX 3080 12 GB with 32 GB of RAM (Series X, the
+/// house, same batch) 19.8 against 19.2 fps, the card's lists 32.1 against 34.1 ms a frame (shaders
+/// read windows from its own memory, not across the bus), the submitting thread's preparing 35.7
+/// against 36.4 ms, and 1.8 GB less of the PC's memory in use, the picture unchanged and the
+/// texture queue in room all the run; with 3072 the queue was out of room in 47 of 57 lines and the
+/// card no faster. Other machines keep them off, as before. An explicit
 /// `VICTORY_WINDOWS_BAR_MB` (0 included) decides as before.
-fn window_mapped_default(shared_small: bool, small_ram: bool, big_card: bool) -> u64 {
+fn window_mapped_default(shared_small: bool, small_ram: bool, big_card: bool, mid_card: bool) -> u64 {
     if shared_small {
         4096
     } else if small_ram {
         3072
     } else if big_card {
         4096
+    } else if mid_card {
+        2048
     } else {
         0
     }
@@ -1105,14 +1116,15 @@ mod window_mapped_default_tests {
     #[test]
     fn big_cards_get_windows_in_card_memory_small_hosts_as_before() {
         // The small hosts, whatever the card: as before.
-        for big_card in [false, true] {
-            assert_eq!(window_mapped_default(true, true, big_card), 4096);
-            assert_eq!(window_mapped_default(true, false, big_card), 4096);
-            assert_eq!(window_mapped_default(false, true, big_card), 3072);
+        for (big_card, mid_card) in [(false, false), (false, true), (true, true)] {
+            assert_eq!(window_mapped_default(true, true, big_card, mid_card), 4096);
+            assert_eq!(window_mapped_default(true, false, big_card, mid_card), 4096);
+            assert_eq!(window_mapped_default(false, true, big_card, mid_card), 3072);
         }
-        // A bigger host: only with a big card.
-        assert_eq!(window_mapped_default(false, false, true), 4096);
-        assert_eq!(window_mapped_default(false, false, false), 0);
+        // A bigger host: 4 GiB with a big card, 2 with a 12 GB one, none below.
+        assert_eq!(window_mapped_default(false, false, true, true), 4096);
+        assert_eq!(window_mapped_default(false, false, false, true), 2048);
+        assert_eq!(window_mapped_default(false, false, false, false), 0);
     }
 }
 

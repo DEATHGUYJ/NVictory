@@ -347,6 +347,7 @@ fn start_collect() {
 /// not doubled.
 pub(crate) fn line() {
     crate::zerofill::line();
+    crate::profiler::start();
     start_collect();
     static WALKING: AtomicBool = AtomicBool::new(false);
     if !on() || WALKING.swap(true, Relaxed) {
