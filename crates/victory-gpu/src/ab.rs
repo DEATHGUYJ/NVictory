@@ -96,7 +96,15 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
     if number == p.number {
         return;
     }
-    let bits = |number: u64| (number % (1 << asked.switches.len())) as u32;
+    // All combinations in turn, each round's order flipped by the Thue-Morse sequence of the round
+    // (one switch: off on on off on off off on ...): something that comes every second or fourth
+    // phase (a task every 30 s against phases of 15) falls on each side alike. Plainly in turn,
+    // a switch that does nothing measured -2.6 % frame time, 8 phases of 8 faster.
+    let bits = |number: u64| {
+        let combos = 1u64 << asked.switches.len();
+        let flip = if (number / combos).count_ones() % 2 == 1 { combos - 1 } else { 0 };
+        ((number % combos) ^ flip) as u32
+    };
     let (was, will) = (bits(p.number), bits(number));
     let (mean, median, most) = summary(&mut p.frames);
     let on: Vec<&str> = asked.switches.iter().enumerate().filter(|(n, _)| was >> n & 1 != 0).map(|(_, s)| s.as_str()).collect();

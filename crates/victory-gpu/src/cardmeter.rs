@@ -115,12 +115,8 @@ static METER: Mutex<Option<Option<Meter>>> = Mutex::new(None);
 
 /// Whether lists are timed.
 pub(crate) fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| match std::env::var_os("VICTORY_CARD_METER") {
-        Some(v) => v != "0",
-        // On in every build: two timestamps and a resolve a list.
-        None => true,
-    })
+    // On in every build: two timestamps and a resolve a list.
+    crate::toggled!("VICTORY_CARD_METER")
 }
 
 fn make() -> Option<Meter> {

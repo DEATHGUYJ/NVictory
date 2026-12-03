@@ -144,6 +144,17 @@ $settings = @{
     # RTX 3080, two runs each: idle in the world 24.8 against 23.9 fps, the cutscene 25.9 against 25.3; the sender works
     # some 8 ms a frame. -More @{VICTORY_SUBMIT_SPLIT='0'} turns it off.
     VICTORY_SUBMIT_SPLIT = '1'
+    # A store of the title's into guarded memory is done through our own view of the page and the thread goes on, the
+    # page staying guarded (VICTORY_STORE_BESIDE): no change of protection for it. RTX 3080 + Ryzen 5 5600T, Series X,
+    # the house, in-run A/B: frame time -2.6 % (8 of 8 phases) and -1.9 % (7 of 8, balanced order). Off: '0'.
+    VICTORY_STORE_BESIDE = '1'
+    # A block the title just opened by a write is not left open for 3 ms (VICTORY_GUARD_REST=0), and a refresh does not
+    # compare what a landing wrote before sending it (VICTORY_LAND_ECHO=0): both as before they came. With stores done
+    # beside the guards, two balanced in-run A/B runs each (RTX 3080 + Ryzen 5 5600T, Series X, the house): the rest
+    # +1.6 % and +1.2 % frame time, the echo +1.2 % and +0.7 %, on against off.
+    # A page taken again is copied whole, not only the 4 KiB parts written since (VICTORY_TAKE_PARTS=0, as before it):
+    # the same two kinds of A/B run, +1.1 % and +1.25 % frame time with the parts.
+    VICTORY_GUARD_REST = '0'; VICTORY_LAND_ECHO = '0'; VICTORY_TAKE_PARTS = '0'
     # Big copies in the card's memory brought up to date by the card itself, from the title's own pages (docs/gpu-pull.md):
     # one 174 MB buffer was 44 % of all CPU copying. RTX 3080, three runs each idle in the world: 25.5 against 24.6 fps,
     # frames over 50 ms 13 against 18 %; the cutscene the same. -More @{VICTORY_GPU_PULL='0'} turns it off.

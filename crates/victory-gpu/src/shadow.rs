@@ -9493,8 +9493,27 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
 }
 
 /// Of [`lookup_buffer`] since the last line: answers from what the thread remembered, from the
-/// map; and [`BUFFERS_CHANGED`] when last told.
+/// map (both added from each thread's own [`LOOKED`] every 1024); and [`BUFFERS_CHANGED`] when
+/// last told.
 pub(crate) static LOOKUPS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+thread_local! {
+    /// This thread's [`LOOKUPS`] not yet added (78,000 lookups a frame on six threads: a shared
+    /// counter each time would bounce one cache line between them).
+    static LOOKED: std::cell::Cell<[u32; 2]> = const { std::cell::Cell::new([0; 2]) };
+}
+
+fn looked(i: usize) {
+    LOOKED.with(|l| {
+        let mut n = l.get();
+        n[i] += 1;
+        if n[i] >= 1024 {
+            LOOKUPS[i].fetch_add(u64::from(n[i]), Ordering::Relaxed);
+            n[i] = 0;
+        }
+        l.set(n);
+    });
+}
 
 /// For the frame-rate line: [`LOOKUPS`] and the map's changes, per frame.
 pub(crate) fn lookups_line(frames: f64) {
@@ -9509,17 +9528,17 @@ pub(crate) fn lookups_line(frames: f64) {
 fn lookup_buffer(address: u64, len: u64) -> BufferHit {
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
-        LOOKUPS[0].fetch_add(1, Ordering::Relaxed);
+        looked(0);
         return BufferHit::Found(Some(shadow));
     }
     let Some(end) = address.checked_add(len.max(1)) else {
         return BufferHit::Found(None);
     };
     if quick && let Some(shadow) = found_in(address, end) {
-        LOOKUPS[0].fetch_add(1, Ordering::Relaxed);
+        looked(0);
         return BufferHit::Found(Some(shadow));
     }
-    LOOKUPS[1].fetch_add(1, Ordering::Relaxed);
+    looked(1);
     {
         let state = buffers_read();
         let key = find_buffer(&state.map, state.max_size(), address, end);

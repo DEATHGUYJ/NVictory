@@ -223,8 +223,10 @@ fn heaps() -> (u64, u64, usize) {
 }
 
 /// How often the address space is walked for the census, in seconds
-/// (`VICTORY_PROCESS_MEMORY_WALK=<s>`, 60; 5 or less: at every line, as
-/// before). The lines between say the last walk's census.
+/// (`VICTORY_PROCESS_MEMORY_WALK=<s>`, 600; 5 or less: at every line, as
+/// before). The lines between say the last walk's census. Every 60 s it was
+/// a walk of about 2 s over 82,000 regions a minute into the house (Series X),
+/// holding the lock the title's mappings and the guards wait for.
 ///
 /// The walk is one `VirtualQuery` a region, each taking the address space's
 /// lock that the title's page mapping and the guards' protection changes
@@ -236,7 +238,7 @@ fn heaps() -> (u64, u64, usize) {
 fn walk_every() -> std::time::Duration {
     static EVERY: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
     *EVERY.get_or_init(|| {
-        let s = std::env::var("VICTORY_PROCESS_MEMORY_WALK").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(60);
+        let s = std::env::var("VICTORY_PROCESS_MEMORY_WALK").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(600);
         std::time::Duration::from_secs(s)
     })
 }
