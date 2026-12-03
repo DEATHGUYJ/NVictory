@@ -123,6 +123,13 @@ struct List {
     closed: AtomicBool,
     #[cfg(windows)]
     host: Option<crate::host::HostList>,
+    /// The CPU's performance counter when the title last submitted the list
+    /// ([`stamp_submitted`]); given to its host sides when they are taken.
+    #[cfg(windows)]
+    submitted: std::sync::atomic::AtomicU64,
+    /// The title's thread that submitted it then.
+    #[cfg(windows)]
+    submitter: std::sync::atomic::AtomicU32,
     #[cfg(windows)]
     state: std::sync::Mutex<crate::draw::State>,
     /// The parts of the recording before `host`, in order, each closed: the
@@ -278,6 +285,19 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     let list = host_list_held(this)?;
     list.title_call();
     Some(list)
+}
+
+/// The title submitted list `this` at `qpc` (the CPU's performance counter), for
+/// `crate::cardmeter`'s gaps.
+#[cfg(windows)]
+pub(crate) fn stamp_submitted(this: This, qpc: u64, thread: u32) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: the title passes one of our lists, closed and submitted: only read here.
+    let list = unsafe { &*this.cast::<List>() };
+    list.submitted.store(qpc, std::sync::atomic::Ordering::Relaxed);
+    list.submitter.store(thread, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// As [`host_list`], not counted as a title call and recording nothing:
@@ -647,6 +667,12 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let Some(host) = std::mem::replace(&mut list.host, spare) else {
             continue;
         };
+        let submitted = list.submitted.load(std::sync::atomic::Ordering::Relaxed);
+        let submitter = u64::from(list.submitter.load(std::sync::atomic::Ordering::Relaxed));
+        for part in list.earlier.iter().map(|part| &part.host).chain(Some(&host)) {
+            part.cpu_stamps[0].store(submitted, std::sync::atomic::Ordering::Relaxed);
+            part.cpu_stamps[2].store(submitter, std::sync::atomic::Ordering::Relaxed);
+        }
         // (Submitted again without a reset: it runs closed, empty.)
         host.close_if_left_open();
         let earlier = std::mem::take(&mut list.earlier);
@@ -728,6 +754,12 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             let Some(host) = std::mem::replace(&mut (*list).host, spare) else {
                 continue;
             };
+            let submitted = (*list).submitted.load(std::sync::atomic::Ordering::Relaxed);
+            let submitter = u64::from((*list).submitter.load(std::sync::atomic::Ordering::Relaxed));
+            for part in (*list).earlier.iter().map(|part| &part.host).chain(Some(&host)) {
+                part.cpu_stamps[0].store(submitted, std::sync::atomic::Ordering::Relaxed);
+                part.cpu_stamps[2].store(submitter, std::sync::atomic::Ordering::Relaxed);
+            }
             // (Submitted again without a reset: it runs closed, empty.)
             host.close_if_left_open();
             let uploads =
@@ -858,6 +890,10 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
                 None
             }
         }),
+        #[cfg(windows)]
+        submitted: std::sync::atomic::AtomicU64::new(0),
+        #[cfg(windows)]
+        submitter: std::sync::atomic::AtomicU32::new(0),
         #[cfg(windows)]
         state: {
             let mut state = crate::draw::State::default();

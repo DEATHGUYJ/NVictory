@@ -295,6 +295,10 @@ pub(crate) struct Recording {
     done: AtomicBool,
     moved: Condvar,
     abandoned: AtomicBool,
+    /// The CPU's performance counter when the title submitted the list (`crate::cardmeter`'s gaps).
+    submitted: std::sync::atomic::AtomicU64,
+    /// The title's thread that submitted it.
+    submitter: std::sync::atomic::AtomicU32,
 }
 
 #[derive(Default)]
@@ -327,6 +331,8 @@ impl Recording {
             done: AtomicBool::new(false),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
+            submitted: std::sync::atomic::AtomicU64::new(0),
+            submitter: std::sync::atomic::AtomicU32::new(0),
         }
     }
 
@@ -345,6 +351,11 @@ impl Recording {
     /// The list of ours it went to (null: it was never begun).
     pub(crate) fn back(&self) -> This {
         held(&self.inner).back as This
+    }
+
+    /// When the title submitted the list ([`submitted`]), as the CPU's performance counter.
+    pub(crate) fn submitted_at(&self) -> (u64, u32) {
+        (self.submitted.load(Relaxed), self.submitter.load(Relaxed))
     }
 
     /// Translates what there is.
@@ -549,6 +560,11 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
             let front = unsafe { &mut (*l.cast_mut().cast::<List>()).thin };
             front.close();
             front.submitted = true;
+            if let Some(recording) = &front.recording {
+                recording.submitted.store(crate::cardmeter::qpc(), Relaxed);
+                // SAFETY: a plain query.
+                recording.submitter.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, Relaxed);
+            }
             front.recording.clone()
         })
         .collect()

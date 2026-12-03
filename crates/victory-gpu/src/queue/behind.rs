@@ -564,6 +564,12 @@ impl Work for Job {
             return vec![self];
         };
         let lists: Vec<This> = recordings.iter().map(|r| r.back()).collect();
+        if crate::cardmeter::on() {
+            for (r, &l) in recordings.iter().zip(&lists) {
+                let (at, thread) = r.submitted_at();
+                crate::list::stamp_submitted(l, at, thread);
+            }
+        }
         let jobs = jobs_of(queue as This, &lists);
         // It stood for one submission not begun.
         let runs = jobs.iter().filter(|j| j.runs()).count() as u64;

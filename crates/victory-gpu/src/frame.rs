@@ -298,6 +298,8 @@ pub(crate) extern "system" fn wait(
             std::thread::sleep(wait);
         }
         last(kind).fetch_max(tick, Ordering::Relaxed);
+        #[cfg(windows)]
+        crate::cardmeter::told(crate::cardmeter::Told::Frame);
         S_OK
     };
     #[cfg(all(windows, feature = "diagnostics"))]

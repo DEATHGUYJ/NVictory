@@ -9082,7 +9082,7 @@ fn quick_find() -> bool {
 
 fn found_at(address: u64, len: u64) -> usize {
     let h = (address ^ len.rotate_left(32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    (h >> 54) as usize % FOUND_MOST
+    (h >> (64 - FOUND_MOST.trailing_zeros())) as usize % FOUND_MOST
 }
 
 /// What this thread remembers of an ask, if nothing changed since.
@@ -9107,6 +9107,50 @@ fn remember(address: u64, len: u64, changed: u64, shadow: &Arc<Shadow>) {
             f.resize_with(FOUND_MOST, || (0, 0, 0, std::sync::Weak::new()));
         }
         f[found_at(address, len)] = (address, len, changed, Arc::downgrade(shadow));
+    });
+}
+
+thread_local! {
+    /// Buffers this thread found lately that no other buffer begins inside, nor at the same
+    /// start under a higher key ([`remember_range`]): every ask that lies within one has it for
+    /// its answer while the map is as it was then ([`BUFFERS_CHANGED`]). Most asks the exact
+    /// answers ([`FOUND`]) miss are new places in buffers already found (each draw's constants
+    /// further along a ring the title fills): 45,000 a frame, 57 % of the asks, in the house.
+    static RANGES: std::cell::RefCell<Vec<Found>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Buffers [`RANGES`] holds.
+const RANGES_MOST: usize = 32;
+
+/// [`RANGES`]' answer for `[address, end)`, if it has one that still stands.
+fn found_in(address: u64, end: u64) -> Option<Arc<Shadow>> {
+    let changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
+    let shadow = RANGES.with(|r| {
+        let mut r = r.borrow_mut();
+        let i = r.iter().position(|&(start, stop, at, _)| at == changed && start <= address && end <= stop)?;
+        let shadow = r[i].3.upgrade();
+        // (The latest found first.)
+        r[..=i].rotate_right(1);
+        shadow
+    })?;
+    // As [`found`].
+    std::sync::atomic::fence(Ordering::SeqCst);
+    (BUFFERS_CHANGED.load(Ordering::SeqCst) == changed).then_some(shadow)
+}
+
+/// Remembers buffer `key` of the map (ending at `stop`) in [`RANGES`] if no other buffer begins
+/// inside it or at its start under a higher key: then [`find_buffer`] answers it for any ask
+/// within it. Called with the map held, at `changed`.
+fn remember_range(map: &BTreeMap<(u64, usize), Entry>, key: (u64, usize), stop: u64, changed: u64, shadow: &Arc<Shadow>) {
+    let Some(next) = key.1.checked_add(1) else { return };
+    if map.range((key.0, next)..(stop, 0)).next().is_some() {
+        return;
+    }
+    RANGES.with(|r| {
+        let mut r = r.borrow_mut();
+        r.retain(|f| f.2 == changed && (f.0, f.1) != (key.0, stop));
+        r.insert(0, (key.0, stop, changed, Arc::downgrade(shadow)));
+        r.truncate(RANGES_MOST);
     });
 }
 
@@ -9448,22 +9492,45 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     }
 }
 
+/// Of [`lookup_buffer`] since the last line: answers from what the thread remembered, from the
+/// map; and [`BUFFERS_CHANGED`] when last told.
+pub(crate) static LOOKUPS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// For the frame-rate line: [`LOOKUPS`] and the map's changes, per frame.
+pub(crate) fn lookups_line(frames: f64) {
+    let [quick, mapped] = [0, 1].map(|i| LOOKUPS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    let now = BUFFERS_CHANGED.load(Ordering::Relaxed);
+    let changed = now.saturating_sub(LOOKUPS[2].swap(now, Ordering::Relaxed)) as f64 / frames;
+    tracing::info!(
+        "title buffers looked up per frame: {quick:.0} remembered by the thread, {mapped:.0} from the map; the map changed {changed:.1} times"
+    );
+}
+
 fn lookup_buffer(address: u64, len: u64) -> BufferHit {
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
+        LOOKUPS[0].fetch_add(1, Ordering::Relaxed);
         return BufferHit::Found(Some(shadow));
     }
     let Some(end) = address.checked_add(len.max(1)) else {
         return BufferHit::Found(None);
     };
+    if quick && let Some(shadow) = found_in(address, end) {
+        LOOKUPS[0].fetch_add(1, Ordering::Relaxed);
+        return BufferHit::Found(Some(shadow));
+    }
+    LOOKUPS[1].fetch_add(1, Ordering::Relaxed);
     {
         let state = buffers_read();
-        match find_buffer(&state.map, state.max_size(), address, end).and_then(|k| state.map.get(&k)) {
+        let key = find_buffer(&state.map, state.max_size(), address, end);
+        match key.and_then(|k| state.map.get(&k).map(|entry| (k, entry))) {
             // The copy is made already (nearly always).
-            Some(Entry { shadow: Some(shadow), .. }) => {
+            Some((k, Entry { shadow: Some(shadow), end: stop })) => {
                 if quick {
                     // (Nobody changes the map while this lock is held.)
-                    remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
+                    let changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
+                    remember(address, len, changed, shadow);
+                    remember_range(&state.map, k, *stop, changed, shadow);
                 }
                 return BufferHit::Found(Some(shadow.clone()));
             }

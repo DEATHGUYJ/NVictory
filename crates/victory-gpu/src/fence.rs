@@ -277,6 +277,10 @@ pub(crate) fn set(this: This, value: u64) {
     });
     drop(waiters);
     #[cfg(windows)]
+    if !TITLE_SIGNAL.get() {
+        crate::cardmeter::told(crate::cardmeter::Told::Fence);
+    }
+    #[cfg(windows)]
     // SAFETY: wake any guest thread polling/blocking via WaitOnAddress on the fence's GPU VA.
     unsafe {
         windows_sys::Win32::System::Threading::WakeByAddressAll((&raw const fence.value).cast());
@@ -306,10 +310,19 @@ pub(crate) fn written(at: usize, bytes: usize) {
         }
         !reached
     });
+    #[cfg(windows)]
+    crate::cardmeter::told(crate::cardmeter::Told::Written);
+}
+
+std::thread_local! {
+    /// The title's own signal from the CPU is under way ([`signal`]): not something we tell it.
+    static TITLE_SIGNAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
     let _called = crate::timeline::span("a fence set");
+    TITLE_SIGNAL.set(true);
     set(this, value);
+    TITLE_SIGNAL.set(false);
     // A queue may have waited for it: what it held runs now.
     #[cfg(windows)]
     crate::queue::release_held(false);

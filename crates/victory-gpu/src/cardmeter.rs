@@ -98,7 +98,10 @@ struct Meter {
     /// Since the last table: every list's begin and end (in the queue's ticks), for how much of
     /// the card's time from the first to the last is covered by lists, and the gaps between them
     /// ([`coverage`]).
-    spans: Vec<(u64, u64)>,
+    spans: Vec<(u64, u64, u32)>,
+    /// By pair: the CPU's performance counter when the title submitted its list, when the list's
+    /// translation closed it, and when its submission was being prepared ([`tag`]); 0: not known.
+    cpu: Vec<[u64; 4]>,
     /// By pair: the title queue's kind its list was submitted from, plus one (0: not known), as
     /// [`tag`] says; and since the last frame-rate line, microseconds and lists by that.
     tags: Vec<u8>,
@@ -171,6 +174,7 @@ fn make() -> Option<Meter> {
             seen: vec![(0, 0); PAIRS as usize],
             spans: Vec::new(),
             tags: vec![0; PAIRS as usize],
+            cpu: vec![[0; 4]; PAIRS as usize],
             by_tag: [(0, 0); 4],
         })
     }
@@ -180,6 +184,7 @@ fn make() -> Option<Meter> {
 /// by kind of list, as read since the last line (of the frames a moment ago,
 /// see the module's notes).
 pub(crate) fn line(frames: f64) {
+    crate::shadow::lookups_line(frames);
     if !on() {
         return;
     }
@@ -217,14 +222,90 @@ pub(crate) fn line(frames: f64) {
 }
 
 /// The list timed by `span` was submitted from a title queue of `kind` (`None`: ours or not known).
-pub(crate) fn tag(span: Span, kind: Option<u32>) {
+/// `cpu`: the CPU's performance counter when the title submitted the list, when its translation
+/// closed it, and now, as its submission is prepared (0: not known).
+pub(crate) fn tag(span: Span, kind: Option<u32>, cpu: [u64; 4]) {
     if span.0 >= PAIRS {
         return;
     }
     let mut meter = METER.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(Some(m)) = meter.as_mut() {
         m.tags[span.0 as usize] = kind.map_or(0, |k| (k + 1).min(3) as u8);
+        m.cpu[span.0 as usize] = cpu;
     }
+}
+
+/// What told the title something it may have waited for ([`told`]).
+#[derive(Clone, Copy)]
+pub(crate) enum Told {
+    /// A fence of the title's moved by us (a submission it waits for has run and landed).
+    Fence = 0,
+    /// A bottom-of-pipe write landed in a fence's value.
+    Written = 1,
+    /// A frame event of our clock (`crate::frame`).
+    Frame = 2,
+}
+
+/// The CPU's performance counter at each [`told`], with what it was, for [`coverage`].
+static TOLD: Mutex<std::collections::VecDeque<(u64, u8)>> = Mutex::new(std::collections::VecDeque::new());
+
+/// The title was told something it may have waited for: now.
+pub(crate) fn told(what: Told) {
+    if !on() {
+        return;
+    }
+    let now = qpc();
+    let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+    if told.len() >= 1 << 17 {
+        told.pop_front();
+    }
+    told.push_back((now, what as u8));
+}
+
+/// Milliseconds of CPU time thread `tid` used since this was last asked about it (the first
+/// time: since it began); `None` if it cannot be read.
+fn thread_cpu(tid: u64) -> Option<f64> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Threading::{GetThreadTimes, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
+    static LAST: Mutex<Option<std::collections::HashMap<u64, u64>>> = Mutex::new(None);
+    // SAFETY: a plain open of a thread of ours by its number.
+    let handle = unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, u32::try_from(tid).ok()?) };
+    if handle.is_null() {
+        return None;
+    }
+    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut a, mut b, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: the handle just opened and our own variables.
+    let ok = unsafe { GetThreadTimes(handle, &mut a, &mut b, &mut kernel, &mut user) } != 0;
+    // SAFETY: the handle just opened.
+    unsafe { CloseHandle(handle) };
+    if !ok {
+        return None;
+    }
+    let t = |f: FILETIME| (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime);
+    let now = t(kernel) + t(user);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let was = last.get_or_insert_with(Default::default).insert(tid, now).unwrap_or(0);
+    Some(now.saturating_sub(was) as f64 / 10_000.0)
+}
+
+/// The CPU's performance counter now.
+pub(crate) fn qpc() -> u64 {
+    let mut now = 0i64;
+    // SAFETY: writes our variable.
+    unsafe { windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut now) };
+    now as u64
+}
+
+/// Ticks a second of [`qpc`].
+fn qpc_frequency() -> u64 {
+    static F: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *F.get_or_init(|| {
+        let mut f = 0i64;
+        // SAFETY: writes our variable.
+        unsafe { windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut f) };
+        f.max(1) as u64
+    })
 }
 
 /// A list of `kind` begins here: the first timestamp of a pair.
@@ -358,7 +439,7 @@ pub(crate) fn collect() {
         }
         let us = micros(begin, end, m.frequency);
         if us > 0 && !matches!(kind, Kind::Pipeline) && m.spans.len() < 1 << 20 {
-            m.spans.push((begin, end));
+            m.spans.push((begin, end, pair));
         }
         match kind {
             Kind::Sync => {
@@ -393,7 +474,8 @@ pub(crate) fn collect() {
     m.frames += 1;
     if m.frames >= 256 {
         let frames = m.frames as f64;
-        coverage(&mut m.spans, m.frequency, frames);
+        let calibration = crate::host::host().and_then(|h| h.clock_calibration());
+        coverage(&mut m.spans, &mut m.cpu, m.frequency, calibration, frames);
         let mut table: Vec<(String, (u64, u64))> = m.by_name.drain().collect();
         table.sort_by_key(|&(_, (_, us))| std::cmp::Reverse(us));
         let all: u64 = table.iter().map(|&(_, (_, us))| us).sum();
@@ -435,17 +517,49 @@ pub(crate) fn collect() {
 /// much the lists cover (overlaps counted once) and the gaps between them by size, per frame. A
 /// gap is the card between two lists: idle with nothing of ours queued, or with work queued that
 /// is not in a list (a submission's start, a wait for a fence).
-fn coverage(spans: &mut Vec<(u64, u64)>, frequency: u64, frames: f64) {
+///
+/// Of the gaps over 2 ms, what the list that ended each was waiting for, by the CPU's clock put on
+/// the card's (`calibration`): the title to submit it, its translation to close it, its
+/// submission's preparing to reach it ([`tag`]), and after that (the rest of the preparing, the
+/// send, the card starting it).
+fn coverage(
+    spans: &mut Vec<(u64, u64, u32)>,
+    cpu: &mut [[u64; 4]],
+    frequency: u64,
+    calibration: Option<(u64, u64)>,
+    frames: f64,
+) {
     if spans.len() < 2 || frequency == 0 {
         spans.clear();
         return;
     }
     spans.sort_unstable();
     let us = |ticks: u64| ticks as f64 * 1e6 / frequency as f64;
+    // A CPU counter on the card's clock.
+    let on_card = |qpc: u64| -> Option<u64> {
+        let (gpu, at) = calibration?;
+        if qpc == 0 {
+            return None;
+        }
+        let d = (i128::from(qpc) - i128::from(at)) * i128::from(frequency) / i128::from(qpc_frequency());
+        u64::try_from(i128::from(gpu) + d).ok()
+    };
     const EDGES: [f64; 6] = [5.0, 20.0, 100.0, 500.0, 2000.0, f64::MAX];
     let mut gaps = [(0u64, 0f64); 6];
-    let (mut covered, mut at) = (0f64, spans[0]);
-    for &(b, e) in spans.iter().skip(1) {
+    // Of the big gaps: the title, the translation, the queue before its preparing, the rest; not known.
+    let mut why = [0f64; 5];
+    // Of the title's part: until the last thing it was told in the gap, by what that was; after it;
+    // with nothing told in the gap.
+    let mut told_split = [0f64; 5];
+    // The title's threads that submitted the lists that ended big gaps, and their part.
+    let mut submitters: std::collections::HashMap<u64, f64> = std::collections::HashMap::new();
+    let told: Vec<(u64, u8)> = {
+        let t = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+        t.iter().filter_map(|&(q, w)| on_card(q).map(|g| (g, w))).collect()
+    };
+    let (mut covered, mut at) = (0f64, (spans[0].0, spans[0].1));
+    let stamped = spans.iter().filter(|s| cpu.get(s.2 as usize).is_some_and(|c| c[0] != 0)).count();
+    for (i, &(b, e, _)) in spans.iter().enumerate().skip(1) {
         if b <= at.1 {
             at.1 = at.1.max(e);
             continue;
@@ -457,6 +571,40 @@ fn coverage(spans: &mut Vec<(u64, u64)>, frequency: u64, frames: f64) {
             let k = EDGES.iter().position(|&edge| gap < edge).unwrap_or(5);
             gaps[k].0 += 1;
             gaps[k].1 += gap;
+            if k == 5 {
+                // The first of the title's lists from here (a submission begins with lists of
+                // ours, which have no stamps).
+                let stamps = spans[i..]
+                    .iter()
+                    .take(32)
+                    .filter_map(|s| cpu.get(s.2 as usize).copied())
+                    .find(|c| c[0] != 0)
+                    .unwrap_or_default();
+                match (on_card(stamps[0]), on_card(stamps[1]), on_card(stamps[2])) {
+                    (Some(submitted), Some(closed), Some(prepared)) => {
+                        let (g0, g1) = (at.1, b);
+                        let part = |from: u64, to: u64| us(to.min(g1).saturating_sub(from.max(g0)));
+                        let title = part(g0, submitted);
+                        if title > 0.0 {
+                            *submitters.entry(stamps[3]).or_default() += title;
+                            let end = submitted.min(g1);
+                            let at_told = told.partition_point(|&(g, _)| g <= end);
+                            match at_told.checked_sub(1).map(|i| told[i]).filter(|&(g, _)| g >= g0) {
+                                Some((g, what)) => {
+                                    told_split[usize::from(what).min(2)] += us(g - g0);
+                                    told_split[3] += us(end - g);
+                                }
+                                None => told_split[4] += title,
+                            }
+                        }
+                        why[0] += title;
+                        why[1] += part(submitted.max(g0), closed);
+                        why[2] += part(submitted.max(closed).max(g0), prepared);
+                        why[3] += part(submitted.max(closed).max(prepared).max(g0), g1);
+                    }
+                    _ => why[4] += gap,
+                }
+            }
         }
         at = (b, e);
     }
@@ -477,7 +625,42 @@ fn coverage(spans: &mut Vec<(u64, u64)>, frequency: u64, frames: f64) {
         all / 1e3 / frames,
         parts.join(", ")
     );
+    let ms = |v: f64| v / 1e3 / frames;
+    tracing::info!(
+        "the card's gaps over 2 ms, per frame, by what the list that ended each waited for: the title to submit it {:.1} ms, \
+         its translation to close it {:.1} ms, its submission's preparing to reach it {:.1} ms, the rest of that preparing, \
+         the send and the card starting it {:.1} ms; not known {:.1} ms ({stamped} of {} lists stamped, calibrated {})",
+        ms(why[0]),
+        ms(why[1]),
+        ms(why[2]),
+        ms(why[3]),
+        ms(why[4]),
+        spans.len(),
+        calibration.is_some()
+    );
+    let mut by: Vec<(u64, f64)> = submitters.into_iter().collect();
+    by.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let by: Vec<String> = by
+        .iter()
+        .take(4)
+        .map(|&(tid, t)| match thread_cpu(tid) {
+            Some(cpu) => format!("thread {tid} {:.1} ms (its CPU time {:.1} ms a frame)", ms(t), cpu / frames),
+            None => format!("thread {tid} {:.1} ms", ms(t)),
+        })
+        .collect();
+    tracing::info!(
+        "of the title's part of those gaps, per frame: until the last it was told in the gap, a fence we moved {:.1} ms, a \
+         bottom-of-pipe write landed {:.1} ms, a frame event {:.1} ms; from that until it submitted {:.1} ms; nothing told in \
+         the gap {:.1} ms; by the thread that submitted: {}",
+        ms(told_split[0]),
+        ms(told_split[1]),
+        ms(told_split[2]),
+        ms(told_split[3]),
+        ms(told_split[4]),
+        by.join(", ")
+    );
     spans.clear();
+    cpu.iter_mut().for_each(|c| *c = [0; 4]);
 }
 
 #[cfg(test)]

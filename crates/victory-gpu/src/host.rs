@@ -2443,6 +2443,9 @@ pub(crate) struct HostList {
     /// The pair its run was timed with, kept at its close for the submission to say which of the
     /// title's queues it went from (`crate::cardmeter::tag`).
     meter_closed: AtomicU32,
+    /// The CPU's performance counter when the title submitted the list and when its translation
+    /// closed it (`crate::cardmeter`'s gaps); 0: not yet.
+    pub(crate) cpu_stamps: [std::sync::atomic::AtomicU64; 3],
     /// With `crate::cardmeter::pipelines`: the pair of the pipeline bound
     /// last, open until the next one is bound or the list closes.
     pipeline_meter: AtomicU32,
@@ -8082,6 +8085,7 @@ impl Host {
                 _alive: Counted::new(),
                 meter: AtomicU32::new(meter),
                 meter_closed: AtomicU32::new(u32::MAX),
+                cpu_stamps: [const { std::sync::atomic::AtomicU64::new(0) }; 3],
                 pipeline_meter: AtomicU32::new(u32::MAX),
                 #[cfg(feature = "diagnostics")]
                 notes,
@@ -10401,8 +10405,18 @@ impl Host {
         let probe = two_queues::on().then(|| two_queues::probe(runs));
         if crate::cardmeter::on() {
             let kind = two_queues::title_kind();
+            let now = crate::cardmeter::qpc();
             for list in runs {
-                crate::cardmeter::tag(crate::cardmeter::Span::from_raw(list.meter_closed.load(Ordering::Relaxed)), kind);
+                crate::cardmeter::tag(
+                    crate::cardmeter::Span::from_raw(list.meter_closed.load(Ordering::Relaxed)),
+                    kind,
+                    [
+                        list.cpu_stamps[0].load(Ordering::Relaxed),
+                        list.cpu_stamps[1].load(Ordering::Relaxed),
+                        now,
+                        list.cpu_stamps[2].load(Ordering::Relaxed),
+                    ],
+                );
             }
         }
         next("submit: the sweep");
@@ -11062,6 +11076,15 @@ impl Host {
         unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(0)
     }
 
+    /// The queue's timestamp and the CPU's performance counter at one moment
+    /// (`crate::cardmeter`'s gaps); `None` if the host cannot say.
+    pub(crate) fn clock_calibration(&self) -> Option<(u64, u64)> {
+        let (mut gpu, mut cpu) = (0u64, 0u64);
+        // SAFETY: a plain query into our own variables.
+        unsafe { self.queue.GetClockCalibration(&mut gpu, &mut cpu) }.ok()?;
+        Some((gpu, cpu))
+    }
+
     /// Moves the debug layer's messages into our log; returns the first
     /// error among them.
     pub(crate) fn log_messages(&self) -> Option<String> {
@@ -11351,6 +11374,7 @@ impl HostList {
         crate::cardmeter::end(&self.list, crate::cardmeter::Span::from_raw(self.pipeline_meter.swap(u32::MAX, Ordering::Relaxed)));
         let closed = self.meter.swap(u32::MAX, Ordering::Relaxed);
         self.meter_closed.store(closed, Ordering::Relaxed);
+        self.cpu_stamps[1].store(crate::cardmeter::qpc(), Ordering::Relaxed);
         crate::cardmeter::end_named(
             &self.list,
             crate::cardmeter::Span::from_raw(closed),

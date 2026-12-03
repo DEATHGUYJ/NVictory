@@ -73,9 +73,11 @@ fn bucket(run: u32) -> usize {
 ///
 /// # Safety
 /// As `ID3D12GraphicsCommandList::ResourceBarrier`.
+#[track_caller]
 pub(crate) unsafe fn rb(list: &ID3D12GraphicsCommandList, barriers: &[D3D12_RESOURCE_BARRIER]) {
     if on() {
         add(CALLS, 1);
+        by_site(std::panic::Location::caller(), barriers);
         for b in barriers {
             match b.Type {
                 D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => add(TRANSITION, 1),
@@ -94,6 +96,30 @@ pub(crate) unsafe fn rb(list: &ID3D12GraphicsCommandList, barriers: &[D3D12_RESO
     }
     // SAFETY: the caller's.
     unsafe { list.ResourceBarrier(barriers) };
+}
+
+/// By the place that recorded them ([`rb`]): calls, and barriers by kind (transition, global UAV,
+/// per-resource UAV, aliasing), since the last line.
+type Site = (&'static str, u32);
+static SITES: std::sync::Mutex<Option<std::collections::HashMap<Site, [u64; 5]>>> = std::sync::Mutex::new(None);
+
+fn by_site(at: &'static std::panic::Location<'static>, barriers: &[D3D12_RESOURCE_BARRIER]) {
+    let mut kinds = [1u64, 0, 0, 0, 0];
+    for b in barriers {
+        let k = match b.Type {
+            D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => 1,
+            // SAFETY: the type says which member is set.
+            D3D12_RESOURCE_BARRIER_TYPE_UAV if unsafe { &b.Anonymous.UAV }.pResource.is_none() => 2,
+            D3D12_RESOURCE_BARRIER_TYPE_UAV => 3,
+            _ => 4,
+        };
+        kinds[k] += 1;
+    }
+    let mut sites = SITES.lock().unwrap_or_else(|e| e.into_inner());
+    let e = sites.get_or_insert_with(Default::default).entry((at.file(), at.line())).or_insert([0; 5]);
+    for (a, b) in e.iter_mut().zip(kinds) {
+        *a += b;
+    }
 }
 
 /// An enhanced `Barrier` call with this many global, buffer and texture barriers.
@@ -268,6 +294,20 @@ pub(crate) fn log(frames: f64) {
         return;
     }
     let c: Vec<f64> = COUNT.iter().map(|c| c.swap(0, Relaxed) as f64 / frames).collect();
+    {
+        let mut sites: Vec<(Site, [u64; 5])> =
+            SITES.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default().into_iter().collect();
+        sites.sort_by_key(|(_, k)| std::cmp::Reverse(k[1] + k[2] + k[3]));
+        let parts: Vec<String> = sites
+            .iter()
+            .take(14)
+            .map(|((file, line), k)| {
+                let f = |n: u64| n as f64 / frames;
+                format!("{file}:{line} calls {:.0} (transition {:.0}, global UAV {:.0}, UAV {:.0})", f(k[0]), f(k[1]), f(k[2]), f(k[3]))
+            })
+            .collect();
+        tracing::info!("barriers per frame by where they are recorded: {}", parts.join("; "));
+    }
     let hist = |at: usize| {
         const NAMES: [&str; BUCKETS] = ["1", "2", "3-4", "5-8", "9-16", "17-32", "33+"];
         (0..BUCKETS).map(|i| format!("{}:{:.1}", NAMES[i], c[at + i])).collect::<Vec<_>>().join(" ")

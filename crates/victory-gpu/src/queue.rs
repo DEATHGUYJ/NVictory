@@ -799,6 +799,14 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
         crate::list::check_put(lists, "ExecuteCommandLists");
+        if crate::cardmeter::on() {
+            let now = crate::cardmeter::qpc();
+            // SAFETY: a plain query.
+            let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+            for &l in lists {
+                crate::list::stamp_submitted(l, now, thread);
+            }
+        }
         if behind::on() && !this.is_null() {
             behind::submit(this, lists);
             return;
