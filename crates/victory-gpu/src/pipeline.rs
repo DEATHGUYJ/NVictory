@@ -565,9 +565,38 @@ pub(crate) fn bound(this: This) {
     let frame = crate::frame::current();
     for shader in &p.shaders {
         tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "first bind");
+        #[cfg(windows)]
+        dump(shader);
     }
     #[cfg(windows)]
     loose_trace::first_bind(this, p.trace_creation, &p.shaders);
+}
+
+/// `VICTORY_DUMP_SHADERS=<folder>;<hash>,<hash>..`: the shaders of those hashes (or every one,
+/// for `*`) are written to the folder at their first bind, the title's container as
+/// `<hash>.container` and our translation as `<hash>.dxil` (a DXIL container `dxc -dumpbin` reads).
+#[cfg(windows)]
+fn dump(shader: &Shader) {
+    static ASKED: std::sync::OnceLock<Option<(std::path::PathBuf, Vec<String>)>> = std::sync::OnceLock::new();
+    let Some((dir, hashes)) = ASKED.get_or_init(|| {
+        let v = std::env::var("VICTORY_DUMP_SHADERS").ok()?;
+        let (dir, list) = v.split_once(';')?;
+        let dir = std::path::PathBuf::from(dir.trim());
+        std::fs::create_dir_all(&dir).ok()?;
+        Some((dir, list.split(',').map(|h| h.trim().to_owned()).filter(|h| !h.is_empty()).collect()))
+    }) else {
+        return;
+    };
+    if !hashes.iter().any(|h| h == "*" || *h == shader.hash) {
+        return;
+    }
+    let _ = std::fs::write(dir.join(format!("{}.container", shader.hash)), &shader.container);
+    match crate::shader_cache::host_shader(&shader.container) {
+        Ok(host) => {
+            let _ = std::fs::write(dir.join(format!("{}.dxil", shader.hash)), &host.dxil);
+        }
+        Err(e) => tracing::info!(hash = %shader.hash, error = %e, "a shader to dump did not translate"),
+    }
 }
 
 /// The host pipeline of a title pipeline; `None` if one of its shaders does

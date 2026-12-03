@@ -591,7 +591,25 @@ enum Console {
     SeriesS,
 }
 
+/// `VICTORY_PIX_CAPTURER=<path of WinPixGpuCapturer.dll>`: PIX's GPU capturer is loaded before
+/// anything touches D3D12 (probes make a device early, and D3D12 hands out that same device later),
+/// for `VICTORY_PIX_CAPTURE` (a measurement).
+#[cfg(windows)]
+fn load_pix_capturer() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryW(name: *const u16) -> *mut core::ffi::c_void;
+    }
+    if let Ok(path) = std::env::var("VICTORY_PIX_CAPTURER") {
+        let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
+        // SAFETY: a nul-terminated path.
+        let _ = unsafe { LoadLibraryW(wide.as_ptr()) };
+    }
+}
+
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    load_pix_capturer();
     #[cfg(windows)]
     match_d3d12_core();
     #[cfg(windows)]

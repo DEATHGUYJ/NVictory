@@ -1700,6 +1700,40 @@ fn background_work_off() -> bool {
 
 fn create() -> anyhow::Result<Host> {
     crate::drvwatch::start();
+    // `VICTORY_PIX_CAPTURER=<path of WinPixGpuCapturer.dll>`: PIX's GPU capturer is loaded before any
+    // D3D12 call, so that `pixtool attach <pid> take-capture` can capture a frame (a measurement).
+    if let Ok(path) = std::env::var("VICTORY_PIX_CAPTURER") {
+        let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
+        // SAFETY: a nul-terminated path.
+        let module = unsafe { windows_sys::Win32::System::LibraryLoader::LoadLibraryW(wide.as_ptr()) };
+        tracing::info!(path, loaded = !module.is_null(), "PIX's GPU capturer (VICTORY_PIX_CAPTURER)");
+        // `VICTORY_PIX_CAPTURE=<seconds>,<file>`: that long after, the next frame is captured into the
+        // file (the capturer's `CaptureNextFrame`, as `PIXGpuCaptureNextFrames` calls it).
+        if !module.is_null()
+            && let Ok(asked) = std::env::var("VICTORY_PIX_CAPTURE")
+            && let Some((secs, file)) = asked.split_once(',')
+            && let Ok(secs) = secs.trim().parse::<u64>()
+        {
+            let module = module as usize;
+            let file = file.trim().to_owned();
+            let _ = std::thread::Builder::new().name("victory-pix".into()).spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(secs));
+                // SAFETY: the module is loaded for good; the export's signature is PIX's.
+                let hr = unsafe {
+                    let f = windows_sys::Win32::System::LibraryLoader::GetProcAddress(module as _, c"CaptureNextFrame".as_ptr().cast());
+                    match f {
+                        Some(f) => {
+                            let f: extern "system" fn(*const u16, u32) -> i32 = std::mem::transmute(f);
+                            let wide: Vec<u16> = file.encode_utf16().chain([0]).collect();
+                            f(wide.as_ptr(), 1)
+                        }
+                        None => -1,
+                    }
+                };
+                tracing::info!(file, hr = format_args!("{hr:#x}"), "PIX capture of the next frame asked for (VICTORY_PIX_CAPTURE)");
+            });
+        }
+    }
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
         // The debug layer only in builds with diagnostics.
@@ -1867,6 +1901,8 @@ fn create() -> anyhow::Result<Host> {
                 })
                 .context("CreateCommandQueue(DIRECT)")?,
         };
+        // (Named for tools that list queues by name: PIX's `pixtool --queue-name`.)
+        let _ = queue.SetName(windows::core::w!("victory_direct"));
         let fence: ID3D12Fence = device
             .CreateFence(0, D3D12_FENCE_FLAG_NONE)
             .context("CreateFence")?;
@@ -12339,13 +12375,21 @@ impl HostList {
             // The pipeline before it ends here on the card's clock.
             crate::cardmeter::end(&self.list, crate::cardmeter::Span::from_raw(self.pipeline_meter.swap(u32::MAX, Ordering::Relaxed)));
             self.pipeline_meter.store(crate::cardmeter::begin_named(&self.list, name).raw(), Ordering::Relaxed);
-        }
-    }
+        }    }
 
     /// The list binds a pipeline: it and its root signature are kept until
     /// the list is reset, and its name noted, the first time only (a kept
     /// object's address names no other).
     pub(crate) fn bind_pipeline(&self, name: &str, pso: &ID3D12PipelineState, root: &ID3D12RootSignature) {
+        // `VICTORY_PIX_MARKERS=1`: a marker naming the pipeline's shaders at every bind (no commas:
+        // pixtool's CSV does not quote them), so a PIX capture's event list says which shaders each
+        // command ran; our own passes bind no marker (a measurement).
+        static MARKERS: OnceLock<bool> = OnceLock::new();
+        if *MARKERS.get_or_init(|| crate::switch::on("VICTORY_PIX_MARKERS")) {
+            let text: Vec<u16> = format!("PSO {}", name.replace(',', " +")).encode_utf16().chain([0]).collect();
+            // SAFETY: an open list; the text is copied when recorded (0: Unicode).
+            unsafe { self.list.SetMarker(0, Some(text.as_ptr().cast()), (2 * text.len()) as u32) };
+        }
         {
             let mut deferred = self.deferred();
             if !deferred.bound.insert(pso.as_raw() as usize) {
