@@ -592,6 +592,14 @@ pub(crate) fn quiet_waits() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_QUIET_WAITS").is_some_and(|v| v == "1"))
 }
 
+/// Root arguments the draw states set since the start: different from what the parameter held, the
+/// same ([`State::root_same`]).
+pub(crate) static ROOT_SET_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+std::thread_local! {
+    static ROOT_SETS: std::cell::Cell<[u32; 2]> = const { std::cell::Cell::new([0; 2]) };
+}
+
 /// Batches of indirect records opened since the start: each a clamp pass on the card, and a
 /// pipeline and root signature to set again for the next draw.
 pub(crate) static BATCH_OPENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -681,6 +689,9 @@ pub(crate) struct State {
     host_pipeline: usize,
     /// Graphics, compute.
     host_roots: [usize; 2],
+    /// By root parameter, what this state last set on the host list since its root signature was
+    /// set ([`State::root_same`]); 0: not known.
+    root_seen: [Vec<u64>; 2],
     host_heaps: [usize; 2],
     host_heaps_set: bool,
     /// The host list (its address) and its epoch the tracking above is valid
@@ -2825,6 +2836,31 @@ impl State {
     /// descriptors its tables hold.
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
+    /// Whether root parameter `param` already holds `key` (a hash of what is set) since this state
+    /// set the root signature, and so the set may be left out (`VICTORY_ROOT_SKIP=1`); notes `key`.
+    /// The card's front end takes every set in turn: a frame of the house sets 25,000 root
+    /// arguments, and its front end stood stalled 95-99 % of the time (PIX, RTX 3080).
+    fn root_same(&mut self, compute: bool, param: u32, key: u64) -> bool {
+        let seen = &mut self.root_seen[usize::from(compute)];
+        let i = param as usize;
+        if seen.len() <= i {
+            seen.resize(i + 1, 0);
+        }
+        let same = seen[i] == key;
+        seen[i] = key;
+        ROOT_SETS.with(|c| {
+            let mut n = c.get();
+            n[usize::from(same)] += 1;
+            if n[0] + n[1] >= 1024 {
+                ROOT_SET_COUNTS[0].fetch_add(u64::from(n[0]), Ordering::Relaxed);
+                ROOT_SET_COUNTS[1].fetch_add(u64::from(n[1]), Ordering::Relaxed);
+                n = [0; 2];
+            }
+            c.set(n);
+        });
+        same && crate::asked_for!("VICTORY_ROOT_SKIP")
+    }
+
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         #[cfg(feature = "diagnostics")]
         let _face = crate::facewatch::binding(p);
@@ -2922,6 +2958,7 @@ impl State {
                 }
             }
             self.host_roots[usize::from(compute)] = root;
+            self.root_seen[usize::from(compute)].clear();
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
@@ -3028,11 +3065,14 @@ impl State {
                     self.user.extend_from_slice(values);
                 }
                 // SAFETY: an open list; `values` covers the parameter.
-                unsafe {
-                    if compute {
-                        l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
-                    } else {
-                        l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                let key = values.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &v| (h ^ u64::from(v)).wrapping_mul(0x100_0000_01b3)) | 1;
+                if !self.root_same(compute, param, key) {
+                    unsafe {
+                        if compute {
+                            l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                        } else {
+                            l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                        }
                     }
                 }
             }
@@ -3043,13 +3083,7 @@ impl State {
                         if let Some(m) = &memory {
                             // SAFETY: an open list; the directory lives as
                             // long as the process and the list holds it.
-                            unsafe {
-                                if compute {
-                                    l.SetComputeRootShaderResourceView(param, m.directory);
-                                } else {
-                                    l.SetGraphicsRootShaderResourceView(param, m.directory);
-                                }
-                            }
+                            if !self.root_same(compute, param, (1u64 << 62) ^ m.directory) { unsafe { if compute { l.SetComputeRootShaderResourceView(param, m.directory); } else { l.SetGraphicsRootShaderResourceView(param, m.directory); } } }
                         }
                         continue;
                     }
@@ -3059,13 +3093,7 @@ impl State {
                         match self.heap_buffers(list) {
                             // SAFETY: an open list; the table lives as long
                             // as the heap the list holds.
-                            Some(gpu) => unsafe {
-                                if compute {
-                                    l.SetComputeRootShaderResourceView(param, gpu);
-                                } else {
-                                    l.SetGraphicsRootShaderResourceView(param, gpu);
-                                }
-                            },
+                            Some(gpu) => if !self.root_same(compute, param, (1u64 << 62) ^ gpu) { unsafe { if compute { l.SetComputeRootShaderResourceView(param, gpu); } else { l.SetGraphicsRootShaderResourceView(param, gpu); } } },
                             None => once!("a shader picks buffers from a view heap that is not set"),
                         }
                         continue;
@@ -3080,13 +3108,7 @@ impl State {
                         match self.heap_strides(list).map(|gpu| gpu + offset) {
                             // SAFETY: an open list; the table lives as long
                             // as the heap the list holds.
-                            Some(gpu) => unsafe {
-                                if compute {
-                                    l.SetComputeRootShaderResourceView(param, gpu);
-                                } else {
-                                    l.SetGraphicsRootShaderResourceView(param, gpu);
-                                }
-                            },
+                            Some(gpu) => if !self.root_same(compute, param, (1u64 << 62) ^ gpu) { unsafe { if compute { l.SetComputeRootShaderResourceView(param, gpu); } else { l.SetGraphicsRootShaderResourceView(param, gpu); } } },
                             None => {
                                 once!("a shader reads descriptor metadata without a view heap set");
                                 if slot == victory_shader::emit::SLOT_VIEW_ADDRESSES {
@@ -3120,13 +3142,7 @@ impl State {
                         }
                         // SAFETY: an open list; `tlas_gpu_va` keeps the host
                         // structure on it.
-                        unsafe {
-                            if compute {
-                                l.SetComputeRootShaderResourceView(param, gpu);
-                            } else {
-                                l.SetGraphicsRootShaderResourceView(param, gpu);
-                            }
-                        }
+                        if !self.root_same(compute, param, (1u64 << 62) ^ gpu) { unsafe { if compute { l.SetComputeRootShaderResourceView(param, gpu); } else { l.SetGraphicsRootShaderResourceView(param, gpu); } } }
                         continue;
                     }
                     let tabled = srv && crate::pipeline::host::bounded_root_srvs();
@@ -3173,13 +3189,7 @@ impl State {
                     // Ours: where a console wave's halves note a meeting that ran out.
                     if let Some(gpu) = crate::pairmiss::address() {
                         // SAFETY: an open list; the buffer lives as long as the process.
-                        unsafe {
-                            if compute {
-                                l.SetComputeRootUnorderedAccessView(param, gpu);
-                            } else {
-                                l.SetGraphicsRootUnorderedAccessView(param, gpu);
-                            }
-                        }
+                        if !self.root_same(compute, param, (2u64 << 62) ^ gpu) { unsafe { if compute { l.SetComputeRootUnorderedAccessView(param, gpu); } else { l.SetGraphicsRootUnorderedAccessView(param, gpu); } } }
                     }
                     continue;
                 }
@@ -3199,13 +3209,7 @@ impl State {
                     if let Some(m) = &memory {
                         // SAFETY: an open list; the buffer lives as long as
                         // the process and the list holds it.
-                        unsafe {
-                            if compute {
-                                l.SetComputeRootUnorderedAccessView(param, m.faults);
-                            } else {
-                                l.SetGraphicsRootUnorderedAccessView(param, m.faults);
-                            }
-                        }
+                        if !self.root_same(compute, param, (2u64 << 62) ^ m.faults) { unsafe { if compute { l.SetComputeRootUnorderedAccessView(param, m.faults); } else { l.SetGraphicsRootUnorderedAccessView(param, m.faults); } } }
                     }
                     continue;
                 }
@@ -3214,13 +3218,7 @@ impl State {
                     if let Some(gpu) = crate::sampled::gpu() {
                         // SAFETY: an open list; the buffer lives as long as
                         // the process.
-                        unsafe {
-                            if compute {
-                                l.SetComputeRootUnorderedAccessView(param, gpu);
-                            } else {
-                                l.SetGraphicsRootUnorderedAccessView(param, gpu);
-                            }
-                        }
+                        if !self.root_same(compute, param, (2u64 << 62) ^ gpu) { unsafe { if compute { l.SetComputeRootUnorderedAccessView(param, gpu); } else { l.SetGraphicsRootUnorderedAccessView(param, gpu); } } }
                     }
                     continue;
                 }
@@ -3297,13 +3295,7 @@ impl State {
             let base = unsafe { s.buffer.GetGPUVirtualAddress() };
             let gpu = base + ((s.gpu(a) - base) & !15);
             // SAFETY: an open list; the address is in a live buffer.
-            unsafe {
-                if compute {
-                    list.list.SetComputeRootUnorderedAccessView(param, gpu);
-                } else {
-                    list.list.SetGraphicsRootUnorderedAccessView(param, gpu);
-                }
-            }
+            if !self.root_same(compute, param, (2u64 << 62) ^ gpu) { unsafe { if compute { list.list.SetComputeRootUnorderedAccessView(param, gpu); } else { list.list.SetGraphicsRootUnorderedAccessView(param, gpu); } } }
             return true;
         }
         let heap = match self.heaps[0] {
@@ -3350,13 +3342,7 @@ impl State {
         };
         let handle = host.gpu_handle(index);
         // SAFETY: an open list; the slot is in the bound view heap.
-        unsafe {
-            if compute {
-                list.list.SetComputeRootDescriptorTable(param, handle);
-            } else {
-                list.list.SetGraphicsRootDescriptorTable(param, handle);
-            }
-        }
+        if !self.root_same(compute, param, (3u64 << 62) ^ handle.ptr) { unsafe { if compute { list.list.SetComputeRootDescriptorTable(param, handle); } else { list.list.SetGraphicsRootDescriptorTable(param, handle); } } }
         true
     }
 
@@ -3436,13 +3422,7 @@ impl State {
         };
         let handle = host.gpu_handle(index);
         // SAFETY: an open list; the slot is in the bound view heap.
-        unsafe {
-            if compute {
-                list.list.SetComputeRootDescriptorTable(param, handle);
-            } else {
-                list.list.SetGraphicsRootDescriptorTable(param, handle);
-            }
-        }
+        if !self.root_same(compute, param, (3u64 << 62) ^ handle.ptr) { unsafe { if compute { list.list.SetComputeRootDescriptorTable(param, handle); } else { list.list.SetGraphicsRootDescriptorTable(param, handle); } } }
         true
     }
 
@@ -5134,6 +5114,10 @@ impl State {
             if let Some((param, word)) = compute_word(p, victory_shader::emit::USER_DISPATCH_THREADS_X) {
                 // SAFETY: an open list; the root signature has the word.
                 unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
+                // (What `root_same` noted of the parameter is not what it holds now.)
+                if let Some(seen) = self.root_seen[1].get_mut(param as usize) {
+                    *seen = 0;
+                }
             }
         }
         note_defrag(p, Some(u64::from(x) * u64::from(y) * u64::from(z)));
