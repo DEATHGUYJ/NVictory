@@ -6070,6 +6070,10 @@ impl State {
         #[cfg(feature = "diagnostics")]
         crate::copystat::stage("tables.direct", &mut mark);
         let mut made = Few::default();
+        // Slots made below are this draw's own (`crate::cast`), and so is
+        // what `readable` brings up to date for them.
+        let _own = crate::cast::scope(true);
+        let cast = crate::cast::generation();
         for group in &plan.groups {
             let slot = group.slot;
             if !selected_slot(&fresh, slot) {
@@ -6111,9 +6115,11 @@ impl State {
                 once!(slot, n, "fresh descriptor table exceeds the available span");
                 continue;
             }
-            // The table and what its entries hold (record words).
+            // The table and what its entries hold (record words), and what
+            // placed views are read through (`crate::cast::generation`).
             let key = {
                 let mut h = RecordHash::default();
+                h.add([cast as u32, (cast >> 32) as u32, 0xca57]);
                 for k in 0..n {
                     let at = table + u64::from(k) * 32;
                     // SAFETY: a descriptor slot in title memory.
@@ -6233,6 +6239,7 @@ impl State {
                             if let Some(view) = crate::descriptor::view(at)
                                 && crate::descriptor::host::is_texture_view(&view)
                             {
+                                let read = read && !cast_read(&view);
                                 host.texture_slot_tabled(title + k, read);
                                 if read {
                                     host.mirror_after(list, title + k, at);
@@ -6311,9 +6318,11 @@ impl State {
                                 && kind.is_some()
                                 && host.texture_slot_queued(title + k)))
                     {
+                        let read = kind.is_some()
+                            && !crate::descriptor::view(table + u64::from(k) * 32).is_some_and(|view| cast_read(&view));
                         listed.tabled = Some((title + k, kind.is_some()));
-                        host.texture_slot_tabled(title + k, kind.is_some());
-                        if kind.is_some() {
+                        host.texture_slot_tabled(title + k, read);
+                        if read {
                             host.mirror_after(list, title + k, table + u64::from(k) * 32);
                         }
                     }
@@ -6356,19 +6365,25 @@ impl State {
                         let kind = used.map(|u| u.kind).or_else(|| {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
                         });
+                        let mut cast = false;
                         if let Some(kind) = kind {
-                            readable(list, kind, &view);
+                            cast = readable(list, kind, &view);
                         }
                         // The title's slot is a table's: out of the queue
                         // of textures picked by index if the draw read it
                         // (its texture is up to date now), and made in
                         // place as the texture pass would have made it,
                         // for a shader that picks it by index all the same.
+                        // (Not one read through a castable texture: the title's
+                        // slot shows the placed texture, which that read left
+                        // as it was; the pass brings it up to date if a
+                        // shader picks the slot by index.)
                         if let Some(title) = title_first
                             && crate::descriptor::host::is_texture_view(&view)
                         {
-                            host.texture_slot_tabled(title + k, kind.is_some());
-                            if kind.is_some() {
+                            let read = kind.is_some() && !cast;
+                            host.texture_slot_tabled(title + k, read);
+                            if read {
                                 host.mirror_after(list, title + k, table + u64::from(k) * 32);
                             }
                         }
@@ -7834,7 +7849,19 @@ impl RecordHash {
     }
 }
 
-fn readable(list: &HostList, kind: ResourceType, view: &View) {
+/// Whether `view`, in a draw's own table, is read through the castable
+/// texture the host writes in its memory (`crate::cast::bound`).
+fn cast_read(view: &View) -> bool {
+    crate::cast::in_table() && {
+        let placed = crate::descriptor::host::placed_texture(view);
+        matches!(placed.as_ref().unwrap_or(view), View::Shader(r, _) if crate::cast::bound(*r as This).is_some())
+    }
+}
+
+/// Brings what `view` shows up to date for a read of `kind` in `list`.
+/// True if it was read through a castable texture ([`cast_read`]): the
+/// placed texture of the view was left as it was.
+fn readable(list: &HostList, kind: ResourceType, view: &View) -> bool {
     #[cfg(feature = "diagnostics")]
     let mut mark = crate::copystat::stage_mark();
     const UNORDERED_ACCESS: u32 = 0x8;
@@ -7862,6 +7889,16 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
     crate::copystat::stage("rd.buffer", &mut mark);
     match (view, kind) {
         (View::Shader(resource, _), ResourceType::Srv) => {
+            // In a draw's own table, a view of packed light the title placed
+            // in the memory of a texture the host writes and made castable:
+            // the slot names that texture (`crate::cast`), which is read as
+            // it is. Nothing is copied.
+            if crate::cast::in_table()
+                && let Some(bound) = crate::cast::bound(*resource as This)
+            {
+                crate::list::ensure_state(list, bound.source(), SHADER_RESOURCE);
+                return true;
+            }
             // A view the title placed, in another format, in the memory of
             // a texture the host writes: that texture's texels, copied on
             // the host (title memory does not have them).
@@ -7938,6 +7975,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
         }
         _ => {}
     }
+    false
 }
 
 /// The pixel shaders whose draws get their slots listed

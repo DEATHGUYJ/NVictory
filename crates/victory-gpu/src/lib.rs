@@ -21,6 +21,8 @@ mod ahead;
 mod alias_rt;
 #[cfg(windows)]
 mod barstat;
+#[cfg(windows)]
+mod cast;
 mod ambient;
 #[cfg(windows)]
 mod mirror;

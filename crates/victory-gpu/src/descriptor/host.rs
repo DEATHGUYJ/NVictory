@@ -4485,6 +4485,9 @@ impl HostHeap {
     /// a moment ago is shown after the draw's list ([`show_after`]; the draw
     /// reads the table's dynamic slots).
     pub(crate) fn mirror_after(&self, list: &crate::host::HostList, index: u32, handle: u64) {
+        // The title's slot, which shaders may pick by index: as the title
+        // wrote it, never read through another texture (`crate::cast`).
+        let _title = crate::cast::scope(false);
         if show_after()
             && !crate::texture::BAKING.get()
             && index < self.count
@@ -5571,8 +5574,10 @@ impl HostHeap {
                 *views = Some(ListViews::new()?);
             }
             let views = views.as_mut()?;
-            if views.recording != recording {
+            let cast = crate::cast::generation();
+            if views.recording != recording || views.cast != cast {
                 views.recording = recording;
+                views.cast = cast;
                 views.made.clear();
             }
             let twins = self.twins.get(index as usize).is_some();
@@ -7396,6 +7401,19 @@ fn make_twinned(
                 // SAFETY: a slot of our heap and a live host structure.
                 unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&tlas_srv(host_va)), at) };
                 return Some(Some(kept));
+            }
+            // A draw's own table: the view of packed light the title placed
+            // in the memory of a texture the host writes reads that texture
+            // as it is (`crate::cast`), which the slot keeps alive.
+            if crate::cast::in_table()
+                && let Some(d) = desc
+                && let Some(bound) = crate::cast::bound(resource)
+            {
+                let mut view = srv_desc(d);
+                view.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
+                // SAFETY: a live texture made castable to the format, and a slot of our heap.
+                unsafe { device.CreateShaderResourceView(&bound.copy.texture, Some(&view), at) };
+                return Some(Some(bound.copy.texture.clone()));
             }
             if let Some(copy) = crate::resource::host_copy(resource) {
                 let texture = &copy.texture;
@@ -11767,6 +11785,8 @@ struct ListView {
 /// copies its descriptor.
 struct ListViews {
     recording: u64,
+    /// `crate::cast::generation` when `made` was begun.
+    cast: u64,
     heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
@@ -11791,7 +11811,7 @@ impl ListViews {
             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
             LIST_VIEW_SLOTS.with(|range| range.set((start, start + Self::SLOTS as usize * step)));
-            Some(ListViews { recording: 0, heap, step, start, made: Default::default() })
+            Some(ListViews { recording: 0, cast: 0, heap, step, start, made: Default::default() })
         }
     }
 

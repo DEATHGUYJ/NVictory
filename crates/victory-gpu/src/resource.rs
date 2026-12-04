@@ -1457,6 +1457,8 @@ pub(crate) struct HostTexture {
     /// Overflow tiles leased from `alias_rt`'s pool; dropped after `texture` so
     /// the tiles are returned only once the reserved resource is released.
     _overflow_tiles: Option<crate::alias_rt::OverflowLease>,
+    /// Made castable to the formats of `crate::cast::formats` (`crate::cast::committed`).
+    casts: bool,
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -2015,6 +2017,17 @@ pub(crate) fn alias_of(this: This) -> Option<Held> {
     alias_with(this, |other| crate::object::add_ref_alive(other).then(|| Held(other))).flatten()
 }
 
+/// Whether `this` is a texture made for an R9G9B9E5 view the title placed
+/// in memory (what `crate::cast::bound` reads through a castable texture).
+#[cfg(windows)]
+pub(crate) fn packed_texture(this: This) -> bool {
+    const R9G9B9E5: u32 = 67;
+    !this.is_null() && {
+        let r = resource(this);
+        r.host.placed.load(std::sync::atomic::Ordering::Relaxed) && pc_format(r.desc.format) == R9G9B9E5
+    }
+}
+
 /// Whether [`alias_of`] would find a live texture for `this`, for callers
 /// that only ask: checks liveness under the table lock without bumping or
 /// dropping the texture's reference count.
@@ -2363,7 +2376,12 @@ fn hosted_with(
             r.host.creation.store(0, Relaxed);
         }
         r.host.twin_tried.store(false, Relaxed);
-        let state = crate::host::legal_state(&texture, crate::host::texture_state(r.host.state));
+        // A castable texture starts in the common state (`crate::cast::committed`).
+        let state = if crate::cast::marked(&texture) {
+            0
+        } else {
+            crate::host::legal_state(&texture, crate::host::texture_state(r.host.state))
+        };
         let mut host = match (tiled, aliased_rt) {
             (Some(tiled), _) => HostTexture::new_tiled(texture, state, tiled),
             (None, Some((fp, overflow))) => HostTexture::new_aliased_rt(texture, state, fp, overflow),
@@ -4923,8 +4941,16 @@ impl HostTexture {
         self.flags
     }
 
+    /// Whether a view in a format of `crate::cast::formats` reads this
+    /// copy as it is: made castable, whole (no level left out, not in tiles,
+    /// not on shared tiles).
+    pub(crate) fn casts(&self) -> bool {
+        self.casts && self.base == 0 && self.tiled.is_none() && self.aliased_rt.is_none()
+    }
+
     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
+        let texture_ref = texture.clone();
         let bytes = host_bytes(&texture);
         // SAFETY: a live texture.
         let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
@@ -4944,6 +4970,7 @@ impl HostTexture {
             flags,
             aliased_rt: None,
             _overflow_tiles: None,
+            casts: crate::cast::marked(&texture_ref),
         }
     }
 
@@ -4973,6 +5000,7 @@ impl HostTexture {
             flags,
             aliased_rt: Some(footprint),
             _overflow_tiles: Some(overflow),
+            casts: false,
         }
     }
 
@@ -5000,6 +5028,7 @@ impl HostTexture {
             flags,
             aliased_rt: None,
             _overflow_tiles: None,
+            casts: false,
         }
     }
 }
@@ -5256,20 +5285,53 @@ fn try_host_texture(
         } else {
             0
         };
-        // SAFETY: the description has the host layout (checked size, same
-        // fields); the out pointer is ours.
-        unsafe {
-            host.device.CreateCommittedResource(
-                &heap,
-                crate::host::fresh(level),
-                (&raw const d).cast(),
-                D3D12_RESOURCE_STATES(
-                    crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32,
-                ),
-                // The same layout: format, then color or depth and stencil.
-                clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
-                &mut texture,
-            )
+        // A texture shaders write as 32-bit words and the title reads as
+        // packed light too: castable, in the common state (`crate::cast`).
+        let casts = crate::cast::formats(
+            windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(d.format as i32),
+            D3D12_RESOURCE_FLAGS(d.flags as i32),
+        );
+        // SAFETY: as below.
+        let cast = (!casts.is_empty() && crate::cast::on())
+            .then(|| unsafe {
+                crate::cast::committed(
+                    &host.device,
+                    &heap,
+                    crate::host::fresh(level),
+                    &*(&raw const d).cast::<D3D12_RESOURCE_DESC>(),
+                    clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+                    casts,
+                )
+            })
+            .flatten();
+        match cast {
+            Some(Ok(made)) => {
+                texture = Some(made);
+                Ok(())
+            }
+            other => {
+                if let Some(Err(e)) = other {
+                    static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                        tracing::warn!(error = %e, desc = ?d, "a castable texture was not made: made as before");
+                    }
+                }
+                // SAFETY: the description has the host layout (checked size,
+                // same fields); the out pointer is ours.
+                unsafe {
+                    host.device.CreateCommittedResource(
+                        &heap,
+                        crate::host::fresh(level),
+                        (&raw const d).cast(),
+                        D3D12_RESOURCE_STATES(
+                            crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32,
+                        ),
+                        // The same layout: format, then color or depth and stencil.
+                        clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+                        &mut texture,
+                    )
+                }
+            }
         }
     };
     if let Err(e) = made {
