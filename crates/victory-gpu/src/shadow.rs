@@ -8975,21 +8975,61 @@ struct Buffers {
     /// Live registration count per buffer size, keeping `max_size()` exact
     /// in O(log n) across inserts, in-place replacements, and removals.
     sizes: BTreeMap<u64, usize>,
+    /// The entries longer than [`BIG_BUFFER`], by (start, resource), with
+    /// their ends: a lookup walks [`Buffers::map`] back only as far as the
+    /// longest of the others reaches ([`Buffers::small_max`]) and asks these
+    /// few apart. Walking back as far as the longest of all went through
+    /// every buffer in between: the title's heaps are hundreds of MB, and
+    /// thousands of buffers lie in them.
+    big: BTreeMap<(u64, usize), u64>,
 }
+
+/// Buffers longer than this are kept in [`Buffers::big`] too.
+const BIG_BUFFER: u64 = 16 << 20;
 
 impl Buffers {
     const fn new() -> Self {
         Self {
             map: BTreeMap::new(),
             sizes: BTreeMap::new(),
+            big: BTreeMap::new(),
         }
     }
 
+    /// The longest buffer of all (the tests' full walk; lookups use [`Buffers::find`]).
+    #[cfg(test)]
     fn max_size(&self) -> u64 {
         self.sizes.keys().next_back().copied().unwrap_or(0)
     }
 
+    /// The longest buffer not in [`Buffers::big`].
+    fn small_max(&self) -> u64 {
+        self.sizes.range(..=BIG_BUFFER).next_back().map_or(0, |(&len, _)| len)
+    }
+
+    /// The buffer that holds `[address, end)` and starts last, as
+    /// [`find_buffer`] over every buffer answers: the others are walked back as
+    /// far as the longest of them reaches, the long ones asked apart (those that
+    /// start further back; the ones in the walk were seen in it).
+    fn find(&self, address: u64, end: u64) -> Option<(u64, usize)> {
+        let small = self.small_max();
+        if let Some(key) = find_buffer(&self.map, small, address, end) {
+            return Some(key);
+        }
+        let walked = end.saturating_sub(small);
+        self.big
+            .range(..(walked.min(address.saturating_add(1)), 0))
+            .rev()
+            .find(|(_, stop)| **stop >= end)
+            .map(|(&key, _)| key)
+    }
+
     fn insert(&mut self, resource: usize, start: u64, len: u64) {
+        if len > BIG_BUFFER {
+            self.big.insert((start, resource), start + len);
+        } else {
+            self.big.remove(&(start, resource));
+        }
         if let Some(prev) = self.map.insert(
             (start, resource),
             Entry {
@@ -9007,6 +9047,7 @@ impl Buffers {
     }
 
     fn remove(&mut self, resource: usize, start: u64) -> Option<Entry> {
+        self.big.remove(&(start, resource));
         let removed = self.map.remove(&(start, resource))?;
         self.decrement_size(removed.end - start);
         Some(removed)
@@ -9173,7 +9214,7 @@ pub(crate) fn unregister(resource: usize, start: u64) {
 pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
     let end = address.checked_add(1)?;
     let state = buffers_read();
-    let key = find_buffer(&state.map, state.max_size(), address, end)?;
+    let key = state.find(address, end)?;
     let entry = state.map.get(&key)?;
     Some((key.0, entry.end - key.0))
 }
@@ -9336,7 +9377,7 @@ fn take_longer() -> bool {
 pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
     let state = buffers_read();
-    let key = find_buffer(&state.map, state.max_size(), address, end)?;
+    let key = state.find(address, end)?;
     state.map.get(&key)?.shadow.clone()
 }
 
@@ -9362,10 +9403,19 @@ pub(crate) fn for_each_overlapping(address: u64, len: u64, mut f: impl FnMut(&Ar
                 f(shadow);
             }
         }
-        let lowest = address.saturating_sub(state.max_size());
+        // Those that start before it: the others no further back than the
+        // longest of them reaches, the long ones ([`Buffers::big`]) apart.
+        let lowest = address.saturating_sub(state.small_max());
         for (_, entry) in state.map.range((lowest, 0)..(address, 0)).rev() {
             if entry.end > address
                 && let Some(shadow) = &entry.shadow
+            {
+                f(shadow);
+            }
+        }
+        for (key, &stop) in state.big.range(..(lowest, 0)) {
+            if stop > address
+                && let Some(shadow) = state.map.get(key).and_then(|entry| entry.shadow.as_ref())
             {
                 f(shadow);
             }
@@ -9541,7 +9591,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
     looked(1);
     {
         let state = buffers_read();
-        let key = find_buffer(&state.map, state.max_size(), address, end);
+        let key = state.find(address, end);
         match key.and_then(|k| state.map.get(&k).map(|entry| (k, entry))) {
             // The copy is made already (nearly always).
             Some((k, Entry { shadow: Some(shadow), end: stop })) => {
@@ -9560,7 +9610,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
         }
     }
     let mut state = buffers();
-    let Some(key) = find_buffer(&state.map, state.max_size(), address, end) else {
+    let Some(key) = state.find(address, end) else {
         return BufferHit::Miss;
     };
     let Some(entry) = state.map.get_mut(&key) else {
@@ -10004,7 +10054,7 @@ fn longest_tail(windows: impl Iterator<Item = (u64, u64)>, address: u64, end: u6
 pub(crate) fn in_buffer(address: u64, len: u64) -> Option<(u64, u64)> {
     let end = address.checked_add(len)?;
     let state = buffers_read();
-    let key = find_buffer(&state.map, state.max_size(), address, end)?;
+    let key = state.find(address, end)?;
     let entry = state.map.get(&key)?;
     Some((key.0, entry.end - key.0))
 }
@@ -12025,6 +12075,57 @@ mod buffer_lookup_tests {
             unregister(outer_id + 1 + i, base + (i as u64) * 256);
         }
         assert_eq!(slot::<extern "system" fn(This) -> u32>(outer_res, 0x10)(outer_res), 0);
+    }
+
+    /// [`Buffers::find`] answers as a walk over every buffer does (the covering
+    /// one that starts last), with long buffers among short ones, replaced at
+    /// another size, and let go.
+    #[test]
+    fn find_with_long_buffers_apart_answers_as_a_full_walk() {
+        let full = |state: &Buffers, address: u64, end: u64| {
+            state.map.iter().filter(|(k, e)| k.0 <= address && e.end >= end).map(|(k, _)| *k).max()
+        };
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let base = 0x7e00_0000_0000_u64;
+        for round in 0..40 {
+            let mut state = Buffers::new();
+            let mut live = Vec::new();
+            for i in 0..200usize {
+                let start = base + next(512 << 20) / 256 * 256;
+                let len = match next(10) {
+                    0 => (BIG_BUFFER + next(400 << 20)).max(1),
+                    1 => BIG_BUFFER,
+                    _ => 256 + next(4 << 20),
+                };
+                let resource = i % 7 + 1;
+                state.insert(resource, start, len);
+                live.push((resource, start));
+                if next(5) == 0 {
+                    // Again at another size.
+                    state.insert(resource, start, 256 + next(64 << 20));
+                }
+                if next(6) == 0 && !live.is_empty() {
+                    let (r, st) = live.swap_remove(next(live.len() as u64) as usize);
+                    state.remove(r, st);
+                }
+            }
+            for _ in 0..400 {
+                let address = base + next(600 << 20);
+                let end = address + 1 + next(1 << 20);
+                assert_eq!(state.find(address, end), full(&state, address, end), "round {round} at {address:#x}..{end:#x}");
+                assert_eq!(
+                    find_buffer(&state.map, state.max_size(), address, end),
+                    full(&state, address, end),
+                    "the full walk itself"
+                );
+            }
+        }
     }
 
     #[test]
