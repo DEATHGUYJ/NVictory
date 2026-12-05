@@ -10227,17 +10227,51 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             return Some(shadow.clone());
         }
     }
-    let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-    let (start, len) = choose(&map, true);
-    if let Some(shadow) = map.get(&(start, len)) {
-        note(shadow);
-        return Some(shadow.clone());
+    // A window to make is made outside the lock: making one creates host
+    // buffers (or opens title memory in place), and every list thread that
+    // read any window waited for it (6 % of their samples once the reads
+    // shared the lock; `made_window` held it for 1,191 samples of the views
+    // and aside threads). Its key is marked as being made meanwhile: an ask
+    // for the same window waits for it, so no window is made twice; asks for
+    // others go on.
+    loop {
+        let map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let key = choose(&map, true);
+        if let Some(shadow) = map.get(&key) {
+            note(shadow);
+            return Some(shadow.clone());
+        }
+        let mut making = MAKING.lock().unwrap_or_else(|e| e.into_inner());
+        drop(map);
+        if making.contains(&key) {
+            while making.contains(&key) {
+                making = MADE.wait(making).unwrap_or_else(|e| e.into_inner());
+            }
+            continue;
+        }
+        making.push(key);
+        drop(making);
+        // (Unmarked however it ends, a panic included.)
+        struct Made((u64, u64));
+        impl Drop for Made {
+            fn drop(&mut self) {
+                MAKING.lock().unwrap_or_else(|e| e.into_inner()).retain(|k| *k != self.0);
+                MADE.notify_all();
+            }
+        }
+        let _made = Made(key);
+        let shadow = made_window(key.0, key.1)?;
+        note(&shadow);
+        LOOSE.write().unwrap_or_else(|e| e.into_inner()).insert(key, shadow.clone());
+        return Some(shadow);
     }
-    let shadow = made_window(start, len)?;
-    note(&shadow);
-    map.insert((start, len), shadow.clone());
-    Some(shadow)
 }
+
+/// [`LOOSE`] keys of windows being made outside its lock ([`loose`]); taken
+/// only under or after [`LOOSE`], never before it.
+static MAKING: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+/// Told when a window being made is in [`LOOSE`] (or failed).
+static MADE: std::sync::Condvar = std::sync::Condvar::new();
 
 /// A new copy of the window `[start, start + len)` of title memory outside
 /// buffers (not yet in [`LOOSE`]).
@@ -12114,6 +12148,85 @@ mod root_cbv_tests {
         drop(got);
         drop(alone);
         for (start, len) in made {
+            remove_loose_for_test(start, len);
+        }
+        // SAFETY: `base` came from `VirtualAlloc` above and all windows are removed.
+        unsafe {
+            VirtualFree(base as *mut _, 0, MEM_RELEASE);
+        }
+    }
+}
+
+#[cfg(test)]
+mod window_making_tests {
+    use std::sync::Arc;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+
+    use super::{LOOSE, Shadow, WINDOW, find, find_any, remove_loose_for_test};
+
+    /// Windows made outside the lock (`loose`): threads asking at once for
+    /// windows no ask has made yet get windows that hold their asks, none
+    /// made twice, and the map holds exactly the windows they were given.
+    #[test]
+    fn windows_first_asked_at_once_are_made_once() {
+        if crate::host::host().is_none() {
+            return; // no host GPU
+        }
+        const RESERVE_LEN: usize = (3 * WINDOW) as usize;
+        // SAFETY: reserving exclusive virtual address space for synthetic testing.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), RESERVE_LEN, MEM_RESERVE, PAGE_NOACCESS) } as u64;
+        assert_ne!(base, 0);
+        let cell = (base + WINDOW - 1) & !(WINDOW - 1);
+        let pages = [cell + 0x1_0000, cell + 0x18_0000, cell + WINDOW + 0x4_0000];
+        for &at in &pages {
+            // SAFETY: inside the reserved region.
+            let p = unsafe { VirtualAlloc(at as *mut _, 0x1_0000, MEM_COMMIT, PAGE_READWRITE) } as u64;
+            assert_eq!(p, at);
+        }
+        let in_cells = || {
+            LOOSE.read().unwrap_or_else(|e| e.into_inner()).range((cell, 0)..(cell + 2 * WINDOW, 0)).map(|(k, _)| *k).collect::<Vec<_>>()
+        };
+        assert!(in_cells().is_empty());
+        let asks: Vec<(u64, u64)> = pages.iter().flat_map(|&p| [(p + 0x80, 0), (p + 0x100, 0x40)]).collect();
+        let ask = |&(address, len): &(u64, u64)| if len == 0 { find(address, 0) } else { find_any(address, len) };
+        let barrier = std::sync::Barrier::new(8);
+        let got: Vec<Vec<Arc<Shadow>>> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..8)
+                .map(|t| {
+                    let (asks, barrier) = (&asks, &barrier);
+                    scope.spawn(move || {
+                        barrier.wait();
+                        // Each thread in another order.
+                        let mut got: Vec<Option<Arc<Shadow>>> = vec![None; asks.len()];
+                        for k in 0..asks.len() {
+                            let i = (k + t) % asks.len();
+                            got[i] = Some(ask(&asks[i]).expect("a window"));
+                        }
+                        got.into_iter().map(Option::unwrap).collect()
+                    })
+                })
+                .collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        // (Which window an ask gets may depend on which were there first:
+        // with tails, an ask that may take any window takes the longest
+        // that holds it. No window is made twice.)
+        let mut by_span: std::collections::BTreeMap<(u64, u64), &Arc<Shadow>> = Default::default();
+        for per_thread in &got {
+            for (&(address, len), w) in asks.iter().zip(per_thread) {
+                let (start, bytes) = w.span();
+                assert!(start <= address && address + len.max(1) <= start + bytes, "ask {address:#x}+{len:#x} in {start:#x}+{bytes:#x}");
+                let first = by_span.entry((start, bytes)).or_insert(w);
+                assert!(Arc::ptr_eq(first, w), "window {start:#x}+{bytes:#x} made twice");
+            }
+        }
+        let given: Vec<(u64, u64)> = by_span.keys().copied().collect();
+        assert_eq!(in_cells(), given, "the map holds what the asks were given");
+        assert!(super::MAKING.lock().unwrap().is_empty());
+        drop(got);
+        for (start, len) in given {
             remove_loose_for_test(start, len);
         }
         // SAFETY: `base` came from `VirtualAlloc` above and all windows are removed.
