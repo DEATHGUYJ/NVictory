@@ -719,6 +719,12 @@ pub fn run(
             // SAFETY: as above.
             unsafe { victory_loader::range_allocator::apply(image.base(), size) };
         }
+        // A fixed benchmark route (VICTORY_BENCH_ROUTE=downtown|drive, off
+        // without it): the game's script tick hooked to take the player
+        // along (`victory_loader::bench_route`; lobomfz/VIctory-xmem #554).
+        #[cfg(windows)]
+        // SAFETY: as above.
+        unsafe { victory_loader::bench_route::apply_asked(image.base(), size) };
     }
     // Descriptor heap hooks (VICTORY_HEAP_HOOKS=1): every store of the title's
     // into its view heap goes through our view of its pages and notes its

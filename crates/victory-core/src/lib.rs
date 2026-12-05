@@ -6,6 +6,7 @@
 //! * [`logging`]: one tracing setup for all binaries.
 //! * [`pad`]: the keys of the keyboard's stand-in gamepad.
 
+pub mod bench;
 pub mod config;
 pub mod logging;
 pub mod pad;

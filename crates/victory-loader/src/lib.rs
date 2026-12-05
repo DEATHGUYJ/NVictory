@@ -32,6 +32,8 @@ pub mod descriptor_sites;
 #[cfg(windows)]
 pub mod heap_sites;
 pub mod frame_rate;
+#[cfg(windows)]
+pub mod bench_route;
 pub mod prepare;
 pub mod range_allocator;
 #[cfg(any(windows, test))]

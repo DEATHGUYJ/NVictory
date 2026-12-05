@@ -17510,6 +17510,15 @@ impl Host {
             crate::streamline::fsr::presented(&p.swap_chain, frame);
             showing.next("the frame meter");
             p.panel.frame(p.meter.line_due());
+            // A benchmark run (`crate::bench`): this frame timed, and the
+            // figures written and the game ended once its time is up.
+            crate::bench::presented(|| {
+                let vram = self.video_memory().map_or(0, |m| m[1]);
+                (vram, panel::process_memory().0)
+            });
+            if crate::bench::due() {
+                crate::bench::finish();
+            }
             p.advisor.frame();
             p.menu.frame();
             p.meter.frame(p.hwnd, shown.0, retry);

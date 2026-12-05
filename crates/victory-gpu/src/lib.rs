@@ -22,6 +22,8 @@ mod alias_rt;
 #[cfg(windows)]
 mod barstat;
 #[cfg(windows)]
+mod bench;
+#[cfg(windows)]
 mod cast;
 mod ambient;
 #[cfg(windows)]
