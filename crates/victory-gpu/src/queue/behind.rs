@@ -629,7 +629,9 @@ impl Work for Job {
 
     fn met(ask: &Ask) -> bool {
         match ask {
-            Ask::Wait(fence, value) => crate::fence::completed(fence.as_this()) >= *value,
+            Ask::Wait(fence, value) => {
+                crate::fence::completed(fence.as_this()) >= *value || crate::host::late_fence_met(fence.as_this(), *value)
+            }
             Ask::Value(wait) => super::value_met(wait),
             Ask::Lists(recordings) => recordings.iter().all(|r| r.done()),
         }
@@ -671,6 +673,7 @@ impl Work for Job {
             Job::Wait(fence, value) => {
                 let value = *value;
                 if crate::fence::completed(fence.as_this()) < value
+                    && !crate::host::late_fence_met(fence.as_this(), value)
                     && !signals.iter().any(|(f, v)| f.as_this() == fence.as_this() && *v >= value)
                 {
                     return Err(next);

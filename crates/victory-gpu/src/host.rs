@@ -6580,6 +6580,33 @@ fn split<T>(lists: Vec<T>, order: Vec<usize>, cut: usize) -> Result<[Run<T>; 2],
     Ok([(a, x), (b, y)])
 }
 
+/// Whether a queue waiting for `fence` to reach `value` may go on now: a
+/// signal of it at least that high is in the line already ([`late_signal`]),
+/// so on the one host queue everything sent from here runs after the work
+/// before that signal. (What it then reads of title memory those flights
+/// write it waits for as any submission does.) `VICTORY_LATE_FENCE=1`;
+/// never with two host queues, whose order is not one line. Ported from
+/// lobomfz/VIctory-xmem 9d72949c5.
+pub(crate) fn late_fence_met(fence: crate::object::This, value: u64) -> bool {
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
+    let asked = crate::ab::pick("VICTORY_LATE_FENCE");
+    #[cfg(not(any(feature = "diagnostics", feature = "ab")))]
+    let asked: Option<bool> = None;
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = asked.unwrap_or_else(|| *ON.get_or_init(|| std::env::var_os("VICTORY_LATE_FENCE").is_some_and(|v| v == "1")));
+    if !on || !late() || two_queues::on() {
+        return false;
+    }
+    let met = line().line.iter().any(|item| matches!(item, Late::Signal(f, v) if f.as_this() == fence && *v >= value));
+    if met {
+        LATE_FENCE_MET.fetch_add(1, Ordering::Relaxed);
+    }
+    met
+}
+
+/// Since the start: queue waits [`late_fence_met`] let go on.
+pub(crate) static LATE_FENCE_MET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// A fence signal on a queue ([`late`]): goes behind the flights in the
 /// air, if there are any, and is set when they are settled. Whether it
 /// did; if not the caller sets the fence now.
