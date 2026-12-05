@@ -10181,36 +10181,54 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     if grow() {
         return grown(address, end, unsized_ask, &note);
     }
-    // The window is there already (nearly always): readers share the lock.
-    if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
+    // The window an ask takes, as the windows are: a tail, the longest
+    // that holds the ask, or the one named for it. (`count`: the asks that
+    // took a longer window than their own are counted, once.)
+    let choose = |map: &BTreeMap<(u64, u64), Arc<Shadow>>, count: bool| -> (u64, u64) {
+        if unsized_ask && tails() {
+            let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+            longest_tail(there, address, end, reach()).unwrap_or_else(|| tail_of(address, end, reach()))
+        } else if any && (fine() || take_longer()) && !unsized_ask {
+            // The windows that begin in the ask's cell at or below the ask (one
+            // that begins in a cell below and reaches this far is passed over:
+            // the ask then makes its own).
+            let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+            let held = holder(there, address, end);
+            if count
+                && !fine()
+                && let Some(held) = held
+                && held != named
+                && !map.contains_key(&named)
+            {
+                TAKEN[0].fetch_add(1, Ordering::Relaxed);
+                TAKEN[1].fetch_add(named.1, Ordering::Relaxed);
+            }
+            held.unwrap_or(named)
+        } else {
+            named
+        }
+    };
+    // The window is there already (nearly always): readers share the lock,
+    // whichever way the ask chooses its window. Only one to make takes the
+    // map for itself, and chooses again under it (the map may have changed
+    // between the locks). With tails or a finer grid every unsized ask and
+    // every ask that may take any window used to take it for itself, and the
+    // list threads queued behind one another to read the map (4 % of their
+    // time in a profile of the house).
+    {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(shadow) = map.get(&named) {
+        let key = if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
+            named
+        } else {
+            choose(&map, false)
+        };
+        if let Some(shadow) = map.get(&key) {
             note(shadow);
             return Some(shadow.clone());
         }
     }
     let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-    let (start, len) = if unsized_ask && tails() {
-        let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
-        longest_tail(there, address, end, reach()).unwrap_or_else(|| tail_of(address, end, reach()))
-    } else if any && (fine() || take_longer()) && !unsized_ask {
-        // The windows that begin in the ask's cell at or below the ask (one
-        // that begins in a cell below and reaches this far is passed over:
-        // the ask then makes its own).
-        let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
-        let held = holder(there, address, end);
-        if !fine()
-            && let Some(held) = held
-            && held != named
-            && !map.contains_key(&named)
-        {
-            TAKEN[0].fetch_add(1, Ordering::Relaxed);
-            TAKEN[1].fetch_add(named.1, Ordering::Relaxed);
-        }
-        held.unwrap_or(named)
-    } else {
-        named
-    };
+    let (start, len) = choose(&map, true);
     if let Some(shadow) = map.get(&(start, len)) {
         note(shadow);
         return Some(shadow.clone());
@@ -12025,6 +12043,79 @@ mod root_cbv_tests {
         drop(cbv_first);
         remove_loose_for_test(win1_start, win1_len);
 
+        // SAFETY: `base` came from `VirtualAlloc` above and all windows are removed.
+        unsafe {
+            VirtualFree(base as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    /// Asks for windows that exist are answered under the shared lock
+    /// (`loose`): many threads asking at once for ranges inside one window,
+    /// sized asks that may take any window and unsized ones, each get the
+    /// window one ask alone gets, and no ask makes a window that a round of
+    /// the same asks one after the other did not make.
+    #[test]
+    fn asks_at_once_find_the_windows_asks_one_by_one_made() {
+        if crate::host::host().is_none() {
+            return; // no host GPU
+        }
+        const RESERVE_LEN: usize = (3 * WINDOW) as usize;
+        // SAFETY: reserving exclusive virtual address space for synthetic testing.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), RESERVE_LEN, MEM_RESERVE, PAGE_NOACCESS) } as u64;
+        assert_ne!(base, 0);
+        let cell = (base + WINDOW - 1) & !(WINDOW - 1);
+        let at = cell + 0x2_0000;
+        // SAFETY: inside the reserved region.
+        let p = unsafe { VirtualAlloc(at as *mut _, 0x1_0000, MEM_COMMIT, PAGE_READWRITE) } as u64;
+        assert_eq!(p, at);
+        let in_cell = || {
+            super::LOOSE.read().unwrap_or_else(|e| e.into_inner()).range((cell, 0)..(cell + WINDOW, 0)).map(|(k, _)| *k).collect::<Vec<_>>()
+        };
+        assert!(in_cell().is_empty());
+        let asks: Vec<(u64, u64)> = (0..24u64).map(|i| (at + 0x40 + i * 0x200, if i % 3 == 0 { 0 } else { 0x100 })).collect();
+        let ask = |&(address, len): &(u64, u64)| if len == 0 { find(address, 0) } else { super::find_any(address, len) };
+        // One by one, twice: the second round makes nothing.
+        let alone: Vec<Arc<super::Shadow>> = asks.iter().map(|a| ask(a).expect("a window")).collect();
+        let made = in_cell();
+        assert!(!made.is_empty());
+        for (a, w) in asks.iter().zip(&alone) {
+            assert!(Arc::ptr_eq(w, &ask(a).unwrap()), "ask {a:x?} again");
+        }
+        assert_eq!(in_cell(), made);
+        // At once.
+        let got: Vec<Vec<Arc<super::Shadow>>> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..8)
+                .map(|t| {
+                    let asks = &asks;
+                    scope.spawn(move || {
+                        let mut got = Vec::new();
+                        for round in 0..50 {
+                            for (i, a) in asks.iter().enumerate() {
+                                let w = ask(a).expect("a window");
+                                if round == 0 {
+                                    got.push(w);
+                                } else {
+                                    assert!(Arc::ptr_eq(&got[i], &w), "thread {t} ask {a:x?} round {round}");
+                                }
+                            }
+                        }
+                        got
+                    })
+                })
+                .collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        for per_thread in &got {
+            for ((a, w), first) in asks.iter().zip(per_thread).zip(&alone) {
+                assert!(Arc::ptr_eq(w, first), "ask {a:x?} at once got another window than alone");
+            }
+        }
+        assert_eq!(in_cell(), made, "asks at once made windows");
+        drop(got);
+        drop(alone);
+        for (start, len) in made {
+            remove_loose_for_test(start, len);
+        }
         // SAFETY: `base` came from `VirtualAlloc` above and all windows are removed.
         unsafe {
             VirtualFree(base as *mut _, 0, MEM_RELEASE);
