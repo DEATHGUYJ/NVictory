@@ -827,21 +827,35 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     if !cold::on() || !cold::COLD.any(first, last) {
         return kernel_written_raw(first, last);
     }
+    // Only long cold runs are left out: in the title each asking costs much
+    // beside its pages (the address space's lock, which its threads' faults
+    // and streaming want too), so cutting one asking into many around short
+    // cold runs cost more than the pages saved (downtown: the asking 15.5 ms
+    // a frame against 9.6). A short cold run is asked with its neighbours:
+    // nothing wrote it, so it adds no pages.
+    const LONG: usize = 64;
     let mut out = Vec::new();
     let mut page = first;
+    let mut ask_from = first;
     while page < last {
-        let start = page;
-        if cold::COLD.any(page, page + 1) {
-            while page < last && cold::COLD.any(page, page + 1) {
-                page += 1;
-            }
-            cold::skipped(page - start);
+        if !cold::COLD.any(page, page + 1) {
+            page += 1;
             continue;
         }
-        while page < last && !cold::COLD.any(page, page + 1) {
+        let start = page;
+        while page < last && cold::COLD.any(page, page + 1) {
             page += 1;
         }
-        out.extend(kernel_written_raw(start, page)?);
+        if page - start >= LONG {
+            if ask_from < start {
+                out.extend(kernel_written_raw(ask_from, start)?);
+            }
+            cold::skipped(page - start);
+            ask_from = page;
+        }
+    }
+    if ask_from < last {
+        out.extend(kernel_written_raw(ask_from, last)?);
     }
     Some(out)
 }

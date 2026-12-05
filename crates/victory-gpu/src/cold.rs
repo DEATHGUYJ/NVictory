@@ -38,6 +38,18 @@
 //! (65-71 against 51-55 ms), while little more was cold: the cause is not
 //! found yet (the cooler's walk over every asked block, with a buffer and a
 //! protection lookup each, is the first suspect). Do not turn it on to play.
+//!
+//! Later, on the downtown benchmark route (3 min, RTX 3080; 16.75 fps
+//! without it, six runs): the cooler retried blocks it could not cool four
+//! times a second (fixed: a minute's rest), and with ~255 MB cold and some
+//! 850 MB a frame no longer asked about, the run was still slower: 14.4 fps,
+//! the asking 15.5 ms a frame against 9.6; with only long cold runs left
+//! out, 13.2 fps and 18.7 ms. The asking grows with the protections, not
+//! only the pages: a read-only block in the middle of an allocation splits
+//! it into separately protected regions, and every address-space operation
+//! (the asking, VirtualQuery, the title's faults and streaming) gets
+//! slower. Page protection is not a way to ask less on Windows here: a dead
+//! end, kept off.
 
 use super::{BLOCK, Bits, PAGE};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -230,6 +242,9 @@ struct Cooler {
     told: Option<(std::time::Instant, [u64; 5])>,
 }
 
+/// The cooler's passes so far (its first few are told stage by stage).
+static TICKS: AtomicU64 = AtomicU64::new(0);
+
 /// Starts the cooler once (from the first submission's asking).
 pub(super) fn start() {
     static STARTED: std::sync::Once = std::sync::Once::new();
@@ -282,11 +297,21 @@ impl Cooler {
         if now.duration_since(when) < QUIET || quiet_since == 0 {
             return;
         }
+        let stage = std::time::Instant::now();
+        let say = |what: &str, extra: String| {
+            let ms = stage.elapsed().as_secs_f64() * 1000.0;
+            if ms > 20.0 || TICKS.load(Relaxed) < 6 {
+                tracing::info!("cold memory: the cooler's pass: {what} at {ms:.1} ms {extra}");
+            }
+        };
+        TICKS.fetch_add(1, Relaxed);
         super::ahead_snapshot_into(&mut self.ahead);
+        say("asked ranges taken", format!("({} ranges)", self.ahead.len()));
         let told: Vec<(usize, usize)> = {
             let told = KERNEL_TOLD.lock().unwrap_or_else(|e| e.into_inner());
             told.iter().filter(|t| now.duration_since(t.2) < KERNEL_KEEP).map(|t| (t.0, t.1)).collect()
         };
+        say("kernel writes told taken", String::new());
         let mut runs: Vec<(usize, usize)> = Vec::new();
         for &(first, last) in &self.ahead.clone() {
             let mut block = first;
@@ -305,6 +330,7 @@ impl Cooler {
                 block += 1;
             }
         }
+        say("candidates found", format!("({} runs, {} blocks)", runs.len(), runs.iter().map(|r| r.1 - r.0).sum::<usize>()));
         for (first, last) in runs {
             if super::owned(first * BLOCK / PAGE, last * BLOCK / PAGE) {
                 continue;
@@ -324,7 +350,10 @@ impl Cooler {
                             at += 1;
                         }
                         if from < at {
-                            for (a, b) in cool(from, at, true) {
+                            say("cooling a window run", format!("({} blocks at {:#x})", at - from, from * BLOCK));
+                            let cooled = cool(from, at, true);
+                            self.left(from, at, &cooled, now);
+                            for (a, b) in cooled {
                                 self.cold.extend(a..b);
                             }
                             continue;
@@ -337,7 +366,10 @@ impl Cooler {
                 let from = (start as usize).div_ceil(BLOCK).max(at);
                 let to = ((start + len) as usize / BLOCK).min(last);
                 if from < to {
-                    for (a, b) in cool(from, to, false) {
+                    say("cooling a buffer run", format!("({} blocks at {:#x})", to - from, from * BLOCK));
+                    let cooled = cool(from, to, false);
+                    self.left(from, to, &cooled, now);
+                    for (a, b) in cooled {
                         self.cold.extend(a..b);
                     }
                 }
@@ -383,6 +415,17 @@ pub(super) fn cool(first: usize, last: usize, strict: bool) -> Vec<(usize, usize
         let wc = info.Protect == PAGE_READWRITE | PAGE_WRITECOMBINE;
         let plain = info.Protect == PAGE_READWRITE;
         if info.State != MEM_COMMIT || info.Type != MEM_PRIVATE || !(plain || wc) {
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if SAID.fetch_add(1, Relaxed) < 12 {
+                tracing::info!(
+                    at = format_args!("{:#x}", block * BLOCK),
+                    blocks = to - block,
+                    state = format_args!("{:#x}", info.State),
+                    kind = format_args!("{:#x}", info.Type),
+                    protect = format_args!("{:#x}", info.Protect),
+                    "cold memory: not cooled: not committed private read-write memory"
+                );
+            }
             block = to;
             continue;
         }
@@ -464,6 +507,22 @@ pub(super) fn cool(first: usize, last: usize, strict: bool) -> Vec<(usize, usize
 }
 
 impl Cooler {
+    /// Blocks of `[first, last)` a cooling left warm (not memory that can
+    /// be, a write before the protection, a kernel write under way) are not
+    /// tried again for a minute: each try asks Windows about the memory and
+    /// may wait for the asking and the guards' lock, which the submitting
+    /// thread needs (tried four times a second, the downtown route ran 15 %
+    /// slower).
+    fn left(&mut self, first: usize, last: usize, cooled: &[(usize, usize)], now: std::time::Instant) {
+        const AGAIN: std::time::Duration = std::time::Duration::from_secs(60);
+        for block in first..last {
+            if !cooled.iter().any(|&(a, b)| a <= block && block < b) {
+                let s = self.strikes.entry(block).or_insert(Strikes { n: 0, not_before: now });
+                s.not_before = s.not_before.max(now + AGAIN);
+            }
+        }
+    }
+
     /// Every five seconds: what was cooled and warmed, per second.
     fn tell(&mut self, now: std::time::Instant) {
         let counts: [u64; 5] = std::array::from_fn(|i| COUNTS[i].load(Relaxed));
@@ -543,9 +602,8 @@ mod tests {
         let (p, b) = memory(4, PAGE_READWRITE);
         assert_eq!(cool(b, b + 4, false), [(b, b + 4)]);
         assert_eq!(protection(p), PAGE_READONLY);
-        let skipped = COUNTS[SKIPPED].load(Relaxed);
+        // (A short cold run is asked with its neighbours, and finds nothing.)
         assert!(asked(b, b + 4).is_empty());
-        assert!(COUNTS[SKIPPED].load(Relaxed) >= skipped + 4, "cold blocks left out of the asking");
         // SAFETY: committed memory of ours; the handler warms the block.
         unsafe { ((p + BLOCK + 100) as *mut u32).write_volatile(0x5eed) };
         // SAFETY: as above.
