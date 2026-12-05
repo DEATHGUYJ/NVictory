@@ -710,6 +710,15 @@ pub fn run(
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
+        // The title's 16-bit range allocator: its slot check and resize under
+        // the allocator's own lock, and -1 never a free node (long-session
+        // hangs and a -1 link crash; `victory_loader::range_allocator`).
+        // `VICTORY_RANGE_FIX=0`: as the title has it.
+        #[cfg(windows)]
+        if std::env::var_os("VICTORY_RANGE_FIX").is_none_or(|v| v != "0") {
+            // SAFETY: as above.
+            unsafe { victory_loader::range_allocator::apply(image.base(), size) };
+        }
     }
     // Descriptor heap hooks (VICTORY_HEAP_HOOKS=1): every store of the title's
     // into its view heap goes through our view of its pages and notes its
