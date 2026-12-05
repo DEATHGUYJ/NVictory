@@ -96,7 +96,11 @@ pub(crate) fn bound(placed: crate::object::This) -> Option<Bound> {
     }
     let found = crate::resource::alias_of(placed).and_then(|held| {
         let copy = crate::resource::host_copy(held.get())?;
-        copy.casts().then_some(Bound { held, copy })
+        if !copy.casts() {
+            refused(placed, held.get(), &copy);
+            return None;
+        }
+        Some(Bound { held, copy })
     });
     let now = found.as_ref().map(|b| (b.source() as usize, b.copy.serial));
     {
@@ -120,6 +124,34 @@ pub(crate) fn bound(placed: crate::object::This) -> Option<Bound> {
         COUNTS[1].fetch_add(1, Relaxed);
     }
     found
+}
+
+/// Says once for each placed texture why the texture the host writes in
+/// its memory is not read as it is (its copy is still made for each list).
+#[cold]
+fn refused(placed: crate::object::This, source: crate::object::This, copy: &crate::resource::HostTexture) {
+    static SAID: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if said.len() >= 64 || said.contains(&(placed as usize)) {
+        return;
+    }
+    said.push(placed as usize);
+    // SAFETY: a live texture.
+    let desc = unsafe { copy.texture.GetDesc() };
+    tracing::info!(
+        view = ?placed,
+        ?source,
+        format = desc.Format.0,
+        flags = format_args!("{:#x}", desc.Flags.0),
+        width = desc.Width,
+        height = desc.Height,
+        levels = desc.MipLevels,
+        layers = desc.DepthOrArraySize,
+        made_castable = marked(&copy.texture),
+        base = copy.base,
+        tiled = copy.tiled.is_some(),
+        "a placed R9G9B9E5 view's texture is copied: the texture the host writes there is not castable"
+    );
 }
 
 thread_local! {
