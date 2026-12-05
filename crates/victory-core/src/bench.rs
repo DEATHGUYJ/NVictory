@@ -15,7 +15,9 @@ pub const SKIPPED_SECONDS: f64 = 60.0;
 
 /// Whether this process is a benchmark run.
 pub fn running() -> bool {
-    std::env::var("VICTORY_BENCH").is_ok_and(|v| v == "rt" || v == "nort")
+    // (Asked at every present: read once.)
+    static RUNNING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *RUNNING.get_or_init(|| std::env::var("VICTORY_BENCH").is_ok_and(|v| v == "rt" || v == "nort"))
 }
 
 /// How long the run lasts: `VICTORY_BENCH_MINUTES`, 5 without it.
