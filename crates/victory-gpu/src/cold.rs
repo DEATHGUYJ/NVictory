@@ -32,7 +32,12 @@
 //! may be written by the kernel in ways nobody tells (an overlapped read's
 //! status block). `VICTORY_COLD_WINDOWS=0`: buffers alone.
 //!
-//! `VICTORY_COLD=1` turns it on; off by default (not yet shown to pay).
+//! `VICTORY_COLD=1` turns it on; off by default. Measured (RTX 3080, the
+//! house, in-run A/B): buffers alone +0.6 +/- 1.1 ms a frame (null); with the
+//! windows too (9b4040543) the phases with it on were ~14 ms a frame SLOWER
+//! (65-71 against 51-55 ms), while little more was cold: the cause is not
+//! found yet (the cooler's walk over every asked block, with a buffer and a
+//! protection lookup each, is the first suspect). Do not turn it on to play.
 
 use super::{BLOCK, Bits, PAGE};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
