@@ -158,10 +158,12 @@ pub(crate) fn vmem_align4() -> bool {
 
 /// Whether the memory directory's entry is read once per address and tested
 /// as the host writes it (`Lower::memory_entry`; lobomfz/VIctory-xmem
-/// 36df10805, da45c04c8). `VICTORY_DIRECTORY_FAST=0`: as before.
+/// 36df10805, da45c04c8). `VICTORY_DIRECTORY_FAST=1`; off by default: on the
+/// downtown benchmark route (RTX 3080, six runs a side) 16.75 against 16.48
+/// fps, about one standard error, and the 1 % low 7.18 against 7.47.
 fn directory_fast() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_DIRECTORY_FAST").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DIRECTORY_FAST").is_some_and(|v| v == "1"))
 }
 
 /// Whether the title dispatches the program by a count of threads whose last
