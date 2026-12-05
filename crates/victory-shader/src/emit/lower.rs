@@ -156,6 +156,14 @@ pub(crate) fn vmem_align4() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_VMEM_ALIGN4").is_none_or(|v| v != "0"))
 }
 
+/// Whether the memory directory's entry is read once per address and tested
+/// as the host writes it (`Lower::memory_entry`; lobomfz/VIctory-xmem
+/// 36df10805, da45c04c8). `VICTORY_DIRECTORY_FAST=0`: as before.
+fn directory_fast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DIRECTORY_FAST").is_none_or(|v| v != "0"))
+}
+
 /// Whether the title dispatches the program by a count of threads whose last
 /// group may be partial: the structure builder's programs of one dimension.
 /// Where no group barrier, two-wave exchange, or loop back to the entry
@@ -3468,7 +3476,9 @@ impl<'a> Lower<'a> {
         // stores (the note below, for one, which else parts every access
         // from the one before it). So the entry of an address looked up
         // before serves again (lobomfz/VIctory-xmem 36df10805).
-        self.s.m.mark_pure(entry);
+        if directory_fast() {
+            self.s.m.mark_pure(entry);
+        }
         let (copy, start) = (self.s.m.extract(c, entry, 0), self.s.m.extract(c, entry, 1));
         let (number, start) = (self.as_int(copy), self.as_int(start));
         // A page without a copy: its number, at a place by the number. In a
@@ -3479,7 +3489,14 @@ impl<'a> Lower<'a> {
         // top (`memory.rs` `fill`, `close`): only an unbound entry's first
         // dword is zero, so it is tested as it is (lobomfz/VIctory-xmem
         // da45c04c8).
-        let empty = self.s.m.cmp(c, pred::EQ, number, zero);
+        let fast = directory_fast();
+        let masked = if fast {
+            number
+        } else {
+            let mask = k(self, !MEMORY_READ_ONLY);
+            self.s.m.bin(c, Bin::And, number, mask)
+        };
+        let empty = self.s.m.cmp(c, pred::EQ, masked, zero);
         let mut missing = empty;
         if let Some(g) = guard {
             missing = self.s.m.bin(c, Bin::And, missing, g);
@@ -3507,7 +3524,12 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let yes = self.s.m.bool(true);
         let there = self.s.m.bin(c, Bin::Xor, empty, yes);
-        let copy = if store {
+        let copy = if store && !fast {
+            let closed = self.s.m.cmp(c, pred::SLT, number, zero);
+            self.s.m.select(c, closed, zero, masked)
+        } else if !fast {
+            masked
+        } else if store {
             // The read-only bit is the sign bit: a signed maximum with zero
             // gives the null slot for those pages and leaves every writable
             // one as it is.
