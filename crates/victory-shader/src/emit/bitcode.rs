@@ -229,6 +229,10 @@ pub(crate) struct Module {
     named: Vec<(String, Vec<Md>)>,
     /// See [`Tag`]: by instruction.
     tags: HashMap<u32, Tag>,
+    /// Calls that read a table nothing changes while the shader runs (the
+    /// memory directory, `lower.rs`): pure for the optimiser, whatever is
+    /// stored meanwhile ([`Module::mark_pure`]).
+    pure_loads: std::collections::HashSet<u32>,
     /// A block that was closed by a meet: later instructions aimed at it belong in the continuation.
     redirect: HashMap<usize, usize>,
 }
@@ -483,6 +487,16 @@ impl Module {
             && census::enabled()
         {
             self.tags.insert(i, tag);
+        }
+    }
+
+    /// `v`, a call that reads a table only the host changes, between
+    /// submissions: the same arguments read the same all through the run, so
+    /// an earlier read serves again past any store. (Ported from
+    /// lobomfz/VIctory-xmem 36df10805.)
+    pub fn mark_pure(&mut self, v: V) {
+        if let V::Inst(i) = v {
+            self.pure_loads.insert(i);
         }
     }
 
