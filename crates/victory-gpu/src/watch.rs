@@ -820,7 +820,34 @@ fn refusals<T>(f: impl FnOnce(&mut std::collections::HashSet<(usize, usize)>) ->
 /// The pages of `[first, last)` the kernel says were written since it was
 /// last asked, in order, each once, with their written parts; `None` if the range is not write-watched
 /// memory of one reservation. The caller holds the range ([`Asking`]).
+///
+/// Cold blocks ([`cold`]) are not asked about: read-only since they were
+/// last asked, nothing wrote them, and a write warms them first.
 fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
+    if !cold::on() || !cold::COLD.any(first, last) {
+        return kernel_written_raw(first, last);
+    }
+    let mut out = Vec::new();
+    let mut page = first;
+    while page < last {
+        let start = page;
+        if cold::COLD.any(page, page + 1) {
+            while page < last && cold::COLD.any(page, page + 1) {
+                page += 1;
+            }
+            cold::skipped(page - start);
+            continue;
+        }
+        while page < last && !cold::COLD.any(page, page + 1) {
+            page += 1;
+        }
+        out.extend(kernel_written_raw(start, page)?);
+    }
+    Some(out)
+}
+
+/// [`kernel_written`], cold blocks asked about too.
+fn kernel_written_raw(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
     if keep_refusals() && refusals(|r| r.contains(&(first, last))) {
@@ -1160,6 +1187,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     if !once() {
         return;
     }
+    cold::start();
     ask_once_end();
     crate::heap_hooks::tell_watch();
     let owned_ranges = owned_snapshot();
@@ -2604,6 +2632,7 @@ fn placeholders_freed(at: usize, len: usize) {
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
+    cold::forget(at / BLOCK, at.saturating_add(len.max(1)).div_ceil(BLOCK));
     refusals_given(at, len);
     if len == 0 || !known_holes() {
         return;
@@ -3838,6 +3867,8 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    // Cold blocks there are warm first ([`cold`]).
+    cold::kernel_write_told(at, len);
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if !light() || PROTECTED.any(at / BLOCK, last) {
@@ -3852,6 +3883,12 @@ pub fn writing(at: usize, len: usize) {
     }
     // A placed texture there changes with no descriptor written.
     crate::descriptor::host::remapped(at, len);
+}
+
+/// The title changes the protection of `[at, at + len)`: cold blocks there
+/// ([`cold`]) are warm first, so the title finds them as it left them.
+pub fn title_memory_protecting(at: usize, len: usize) {
+    cold::warm_range(at, len);
 }
 
 /// DirectStorage has finished writing bytes into `[at, at + len)` (either
@@ -3915,6 +3952,10 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
             g.kernel.push((first, last));
         }
     }
+    // Cold blocks there are warm before the kernel writes (it would fail
+    // on a read-only page instead of faulting); the write under way keeps
+    // them from being cooled (`Guards::kernel`).
+    cold::kernel_write_told(at, len);
     // A give-back of zero memory under way (`crate::zerofill`) ends first;
     // the next one sees this write and leaves its range alone.
     drop(crate::zerofill::hold());
@@ -4089,6 +4130,10 @@ static MAPPING: std::sync::RwLock<()> = std::sync::RwLock::new(());
 // (A module of this file's: `rangelock.rs` beside it.)
 #[path = "rangelock.rs"]
 pub(crate) mod rangelock;
+
+// (Another: `cold.rs` beside it.)
+#[path = "cold.rs"]
+pub(crate) mod cold;
 
 /// The same, by range (`VICTORY_RANGE_LOCK=1`): a read waits only for a
 /// change of mapping whose pages meet its own, and a change only for reads
@@ -4426,6 +4471,10 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    {
+        let bytes = if len != 0 { len } else { allocation_end(at, at).saturating_sub(at) };
+        cold::forget(at / BLOCK, at.saturating_add(bytes.max(1)).div_ceil(BLOCK));
+    }
     crate::zerofill::title_freed(at, len);
     let ro_len = if len != 0 {
         len
@@ -4698,6 +4747,11 @@ pub(crate) fn install() {
         }
         let at = r.ExceptionInformation[1];
         let block = at / BLOCK;
+        // A cold block ([`cold`]): writable again, and the write made again,
+        // whoever's (our own copies' too: the block is not ours to fail on).
+        if cold::warm_fault(at, block) {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         // Descriptor heap hooks: the hooked view heap is written through its hooks
         // only; a write that faults on its guard is one they miss, and is traced
         // (`crate::heap_hooks`; its STRICT switch stops the process there).
