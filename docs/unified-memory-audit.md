@@ -910,6 +910,24 @@ Left of these two phases, and why:
 - **`findings.md` and the two READMEs were not corrected**: they are dated
   accounts of runs. Section 9 lists what in them no longer holds.
 
+**Since then (2026-12-05, branch `combined`).** On by default in the NVIDIA
+launcher, each measured on its own: the card's steps (`VICTORY_CARD_STEPS=2`,
+U1); shader writes into write-combined memory stay on the card
+(`VICTORY_WC_NO_BACK`, U2's first class); windows in card memory the CPU
+maps on cards of 11 GB or more (U3, 4c790d300); GPU pull, the card copying a
+big copy's changed pages up from the title's own pages (`VICTORY_GPU_PULL`,
+`docs/gpu-pull.md`); a submission prepared while the one before it is sent
+(`VICTORY_SUBMIT_SPLIT`). Then, aimed at the card's gaps rather than
+the bytes: placed R9G9B9E5 views read through castable textures, no copy per
+list (`crate::cast`, 5140b7a11). Written, not yet shown to pay: cold memory
+(`watch::cold`, `cold.rs`; one in-run A/B session +0.6 +/- 1.1 ms, null,
+with ~256 MB of buffers cold and 0.4 to 1 GB a frame not asked about):
+blocks of the title's buffers that nothing wrote for two seconds are made
+read-only and left out of the kernel's asking, which was the largest part
+of the preparing the card waited for (5.6 ms a frame inside
+`NtGetWriteWatch` in the house; `nogtaiv/shadertools/gapattr.py` attributes
+each card gap of a timeline to the submitting thread's stages).
+
 **Phase 2, unified memory.** U1, then U3 and U4, then U2's first two
 classes, each behind its switch and each judged by the frame line and by
 `VICTORY_UPCOPY_CHECK`. U2's third class and U6 only if Phase 0's counts
