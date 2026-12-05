@@ -872,6 +872,7 @@ fn make_neutral(device: &ID3D12Device) -> windows::core::Result<NeutralPass> {
 /// Replaces only the diffuse probe UAV, before materials and the UI are composed.
 /// Called after a direct nonempty dispatch, even when no matching depth exists.
 pub(crate) fn neutral_after(list: &HostList, role: Role, desc: &D3D12_RESOURCE_DESC, image: D3D12_GPU_DESCRIPTOR_HANDLE) -> bool {
+    let _ours = crate::cardmeter::ours(&list.list, "ours: ambient neutral pass");
     let Some(level) = neutral_level().filter(|_| neutral_image(role, desc)) else { return false };
     // With rays (here only with `VICTORY_AMBIENT_RT`'s band, [`on`]) the
     // band's keep and raise run instead: the traced light is kept, not replaced.
@@ -1100,6 +1101,7 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
 /// if it recorded nothing.
 pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     use std::sync::atomic::Ordering;
+    let _ours = crate::cardmeter::ours(&list.list, "ours: ambient light pass");
     let Some(pass) = pass() else {
         return false;
     };

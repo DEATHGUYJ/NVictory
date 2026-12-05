@@ -472,6 +472,7 @@ fn record_clamp(
     (kind, stride, records): (u32, u32, u32),
     (ahead, wait): (bool, bool),
 ) -> bool {
+    let _ours = crate::cardmeter::ours(l, "ours: indirect argument clamp passes");
     let Some(bytes) = validate_layout(
         (kind, stride, records),
         src_offset,

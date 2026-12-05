@@ -367,6 +367,29 @@ pub(crate) fn begin_named(list: &ID3D12GraphicsCommandList, name: &str) -> Span 
     span
 }
 
+/// What the layer itself records on one of the title's lists, measured on
+/// the card while this lives, under `what` (with
+/// `VICTORY_CARD_METER_PIPELINES=1` alone; nothing otherwise). It is a row
+/// of the table by pipeline: the pipeline's own row around it still holds
+/// it, so this row says how much of the card's time is ours.
+pub(crate) struct Ours<'a>(Option<(&'a ID3D12GraphicsCommandList, Span)>);
+
+pub(crate) fn ours<'a>(list: &'a ID3D12GraphicsCommandList, what: &str) -> Ours<'a> {
+    if !pipelines() {
+        return Ours(None);
+    }
+    let span = begin_named(list, what);
+    Ours((span.0 != u32::MAX).then_some((list, span)))
+}
+
+impl Drop for Ours<'_> {
+    fn drop(&mut self) {
+        if let Some((list, span)) = self.0.take() {
+            end(list, span);
+        }
+    }
+}
+
 /// [`end`] for one of the title's lists, with what it mostly is: the
 /// pipelines it binds (`names`, in order, as the list keeps them). Every
 /// 256 frames the card's time is logged by that name: which of the title's

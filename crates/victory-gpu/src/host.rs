@@ -3115,6 +3115,7 @@ fn record_twin_copy(
     twin: &crate::resource::Twin,
     colour: bool,
 ) {
+    let _ours = crate::cardmeter::ours(list, "ours: depth twin copies");
     let (from, to) = if colour {
         (depth, &twin.colour.texture)
     } else {
@@ -12259,6 +12260,7 @@ impl HostList {
                 for (depth, twin, colour) in &plan.syncs {
                     record_twin_copy(list, &depth.texture, twin, *colour);
                 }
+                let ours = crate::cardmeter::ours(list, "ours: prelude uploads and detiles");
                 // Buffers only: detile before any prelude texture copy reads them.
                 for (upload, _) in &plan.uploads {
                     upload.staging().record_detile(list, plan.submission);
@@ -12273,6 +12275,7 @@ impl HostList {
                 for staging in &plan.detiles {
                     staging.record_detile(list, plan.submission);
                 }
+                drop(ours);
                 list.Close()
             })
         };

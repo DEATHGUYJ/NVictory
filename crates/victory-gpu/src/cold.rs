@@ -29,7 +29,7 @@
 //! card reads): the title's other memory may be written by the kernel in ways
 //! nobody tells (an overlapped read's status block).
 //!
-//! `VICTORY_COLD=0`: nothing is cooled, as before.
+//! `VICTORY_COLD=1` turns it on; off by default (not yet shown to pay).
 
 use super::{BLOCK, Bits, PAGE};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -63,15 +63,20 @@ const BY_TELLING: usize = 2;
 const CAUGHT: usize = 3;
 const SKIPPED: usize = 4;
 
-/// Whether blocks are cooled and left out of the asking (`VICTORY_COLD`, on
-/// by default; with `VICTORY_AB` naming it, it changes with its phases).
+/// Whether blocks are cooled and left out of the asking (`VICTORY_COLD=1`;
+/// off by default until a run shows it pays: one in-run A/B session read
+/// +0.6 +/- 1.1 ms; with `VICTORY_AB` naming it, it changes with its phases).
 pub(super) fn on() -> bool {
+    // (The tests drive the mechanism itself.)
+    if cfg!(test) {
+        return true;
+    }
     #[cfg(any(feature = "diagnostics", feature = "ab"))]
     if let Some(on) = crate::ab::pick("VICTORY_COLD") {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_COLD").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COLD").is_some_and(|v| v == "1"))
 }
 
 /// [`super::kernel_written`] skipped these blocks.

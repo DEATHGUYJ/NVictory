@@ -7903,8 +7903,11 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) -> bool {
             // a texture the host writes: that texture's texels, copied on
             // the host (title memory does not have them).
             crate::texture::seed_pending(list, *resource as This);
-            let aliased = crate::resource::alias_of(*resource as This)
-                .is_some_and(|source| crate::texture::alias(list, *resource as This, source.get()));
+            let aliased = {
+                let _ours = crate::cardmeter::ours(&list.list, "ours: alias copies");
+                crate::resource::alias_of(*resource as This)
+                    .is_some_and(|source| crate::texture::alias(list, *resource as This, source.get()))
+            };
             if !aliased
                 && let Some(t) = crate::resource::host_copy(*resource as This)
                 && t.flags() & 0x7 == 0
@@ -7916,6 +7919,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) -> bool {
                     (Some(_), View::Shader(_, Some(desc))) => crate::resource::first_mip(desc),
                     _ => 0,
                 };
+                let _ours = crate::cardmeter::ours(&list.list, "ours: texture uploads in a list");
                 crate::texture::upload_from(list, *resource as This, first);
             }
             #[cfg(feature = "diagnostics")]
