@@ -4158,6 +4158,17 @@ fn cut_protections(all: &mut std::collections::BTreeMap<u64, (u64, u32)>, a: u64
     }
 }
 
+/// Whether all of `[address, address + len)` lies in one range the title
+/// gave a GPU protection of its own (`PAGE_GRAPHICS_*` read or read-write
+/// bits, as it asked for them): memory it made for the GPU to read, not its
+/// general heaps (`crate::watch::cold`).
+pub(crate) fn gpu_intended(address: u64, len: u64) -> bool {
+    const GRAPHICS: u32 = 0x1000 | 0x2000 | 0x4000 | 0x8000 | 0x1_0000;
+    let end = address.saturating_add(len);
+    let all = PROTECTIONS.read().unwrap_or_else(|e| e.into_inner());
+    all.range(..=address).next_back().is_some_and(|(&s, &(e, p))| s <= address && e >= end && p & GRAPHICS != 0)
+}
+
 /// The title let go of `[at, at + len)` (`len` 0: of the record at `at`).
 pub(crate) fn protection_freed(at: usize, len: usize) {
     let mut all = PROTECTIONS.write().unwrap_or_else(|e| e.into_inner());

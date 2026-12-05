@@ -25,9 +25,12 @@
 //! allocation forgets what was cold there. A block warmed again and again
 //! waits longer each time before it is cooled again.
 //!
-//! Only blocks inside the title's registered buffers are cooled (memory the
-//! card reads): the title's other memory may be written by the kernel in ways
-//! nobody tells (an overlapped read's status block).
+//! Blocks inside the title's registered buffers are cooled, and outside them
+//! (the windows of title memory shaders read by address) only memory the
+//! title gave a GPU protection of its own (`PAGE_GRAPHICS_*`), in an
+//! allocation no kernel write was ever told into: the title's general memory
+//! may be written by the kernel in ways nobody tells (an overlapped read's
+//! status block). `VICTORY_COLD_WINDOWS=0`: buffers alone.
 //!
 //! `VICTORY_COLD=1` turns it on; off by default (not yet shown to pay).
 
@@ -155,11 +158,29 @@ pub(super) fn warm_range(at: usize, len: usize) {
 /// blocks are not cooled for [`KERNEL_KEEP`].
 static KERNEL_TOLD: std::sync::Mutex<Vec<(usize, usize, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
 
+/// Allocations (their base) a kernel write was told into: none of their
+/// memory outside the title's buffers is cooled ([`cool`]'s `strict`).
+static KERNEL_ALLOCS: std::sync::Mutex<Option<std::collections::HashSet<usize>>> = std::sync::Mutex::new(None);
+
+/// The allocation `at` lies in (its base), if it is memory.
+fn allocation_of(at: usize) -> Option<usize> {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    // SAFETY: plain data filled in by the query.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer of the right size.
+    (unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) } != 0 && !info.AllocationBase.is_null())
+        .then_some(info.AllocationBase as usize)
+}
+
 /// A kernel write into `[at, at + len)` is about to be made: its cold blocks
-/// are warmed and stay out of cooling a while.
+/// are warmed and stay out of cooling a while; its allocation's memory
+/// outside buffers is never cooled.
 pub(super) fn kernel_write_told(at: usize, len: usize) {
     if !EVER.any(at / BLOCK, at.saturating_add(len.max(1)).div_ceil(BLOCK)) && !on() {
         return;
+    }
+    if let Some(base) = allocation_of(at) {
+        KERNEL_ALLOCS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(base);
     }
     warm_range(at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len.max(1)).div_ceil(BLOCK));
@@ -283,10 +304,27 @@ impl Cooler {
             if super::owned(first * BLOCK / PAGE, last * BLOCK / PAGE) {
                 continue;
             }
-            // Inside the title's buffers alone, a buffer at a time.
+            // Inside the title's buffers, a buffer at a time; outside them,
+            // memory the title gave a GPU protection ([`windows`]), a run of
+            // such blocks at a time, strictly ([`cool`]).
             let mut at = first;
             while at < last {
                 let Some((start, len)) = crate::shadow::in_buffer((at * BLOCK) as u64, BLOCK as u64) else {
+                    if windows() {
+                        let from = at;
+                        while at < last
+                            && crate::shadow::in_buffer((at * BLOCK) as u64, BLOCK as u64).is_none()
+                            && crate::shadow::gpu_intended((at * BLOCK) as u64, BLOCK as u64)
+                        {
+                            at += 1;
+                        }
+                        if from < at {
+                            for (a, b) in cool(from, at, true) {
+                                self.cold.extend(a..b);
+                            }
+                            continue;
+                        }
+                    }
                     at += 1;
                     continue;
                 };
@@ -294,7 +332,7 @@ impl Cooler {
                 let from = (start as usize).div_ceil(BLOCK).max(at);
                 let to = ((start + len) as usize / BLOCK).min(last);
                 if from < to {
-                    for (a, b) in cool(from, to) {
+                    for (a, b) in cool(from, to, false) {
                         self.cold.extend(a..b);
                     }
                 }
@@ -304,11 +342,20 @@ impl Cooler {
     }
 }
 
+/// Whether memory outside the title's buffers is cooled too: what the title
+/// gave a GPU protection of its own, in allocations no kernel write was told
+/// into (`VICTORY_COLD_WINDOWS=0`: buffers alone).
+fn windows() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COLD_WINDOWS").is_none_or(|v| v != "0"))
+}
+
 /// Cools the blocks `[first, last)` where their memory allows it (committed,
-/// private, read-write, no kernel write under way): makes them read-only,
+/// private, read-write, no kernel write under way; `strict`: and in an
+/// allocation no kernel write was ever told into): makes them read-only,
 /// asks the kernel once more and notes what it found, and leaves cold those
 /// it found unwritten. The runs left cold.
-pub(super) fn cool(first: usize, last: usize) -> Vec<(usize, usize)> {
+pub(super) fn cool(first: usize, last: usize, strict: bool) -> Vec<(usize, usize)> {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOMBINE,
         VirtualProtect, VirtualQuery,
@@ -331,6 +378,16 @@ pub(super) fn cool(first: usize, last: usize) -> Vec<(usize, usize)> {
         let wc = info.Protect == PAGE_READWRITE | PAGE_WRITECOMBINE;
         let plain = info.Protect == PAGE_READWRITE;
         if info.State != MEM_COMMIT || info.Type != MEM_PRIVATE || !(plain || wc) {
+            block = to;
+            continue;
+        }
+        if strict
+            && KERNEL_ALLOCS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|k| k.contains(&(info.AllocationBase as usize)))
+        {
             block = to;
             continue;
         }
@@ -479,7 +536,7 @@ mod tests {
         let _one = crate::watch::one_view_test();
         crate::watch::install();
         let (p, b) = memory(4, PAGE_READWRITE);
-        assert_eq!(cool(b, b + 4), [(b, b + 4)]);
+        assert_eq!(cool(b, b + 4, false), [(b, b + 4)]);
         assert_eq!(protection(p), PAGE_READONLY);
         let skipped = COUNTS[SKIPPED].load(Relaxed);
         assert!(asked(b, b + 4).is_empty());
@@ -507,7 +564,7 @@ mod tests {
         let before = crate::watch::ASKED.load(Relaxed);
         // SAFETY: committed memory of ours, not cooled yet.
         unsafe { ((p + 2 * BLOCK + 8) as *mut u8).write_volatile(7) };
-        assert_eq!(cool(b, b + 3), [(b, b + 2)]);
+        assert_eq!(cool(b, b + 3, false), [(b, b + 2)]);
         assert!(!COLD.any(b + 2, b + 3));
         assert_eq!(protection(p + 2 * BLOCK), PAGE_READWRITE);
         assert!(crate::watch::WRITTEN_EPOCHS.any_after(b + 2, b + 3, before), "noted in the journal");
@@ -536,7 +593,7 @@ mod tests {
             unsafe { ReadFile(f.as_raw_handle() as _, at as *mut u8, 4096, &mut n, std::ptr::null_mut()) != 0 && n == 4096 }
         };
         let (p, b) = memory(2, PAGE_READWRITE);
-        assert_eq!(cool(b, b + 2), [(b, b + 2)]);
+        assert_eq!(cool(b, b + 2, false), [(b, b + 2)]);
         // Untold: the kernel refuses to write a read-only page.
         assert!(!read_into(p), "a kernel write into a cold block fails untold");
         assert!(COLD.any(b, b + 1));
@@ -559,7 +616,7 @@ mod tests {
         crate::watch::install();
         let (p, b) = memory(1, PAGE_READWRITE);
         for round in 0..20u32 {
-            assert_eq!(cool(b, b + 1), [(b, b + 1)], "round {round}");
+            assert_eq!(cool(b, b + 1, false), [(b, b + 1)], "round {round}");
             let start = std::sync::Barrier::new(8);
             std::thread::scope(|s| {
                 for t in 0..8usize {
@@ -586,7 +643,7 @@ mod tests {
         let _one = crate::watch::one_view_test();
         crate::watch::install();
         let (p, b) = memory(1, PAGE_READWRITE | PAGE_WRITECOMBINE);
-        assert_eq!(cool(b, b + 1), [(b, b + 1)]);
+        assert_eq!(cool(b, b + 1, false), [(b, b + 1)]);
         assert_eq!(protection(p), PAGE_READONLY | PAGE_WRITECOMBINE);
         // SAFETY: committed memory of ours.
         unsafe { (p as *mut u64).write_volatile(42) };
@@ -595,13 +652,33 @@ mod tests {
         free(p, 1);
     }
 
+    /// Outside buffers (`strict`), an allocation a kernel write was told into
+    /// is never cooled; GPU-protected memory is told from the rest.
+    #[test]
+    fn strict_cooling_leaves_allocations_the_kernel_wrote_alone() {
+        let _one = crate::watch::one_view_test();
+        crate::watch::install();
+        let (p, b) = memory(2, PAGE_READWRITE);
+        let (q, c) = memory(1, PAGE_READWRITE);
+        drop(crate::watch::kernel_writing(p, 16));
+        assert!(cool(b, b + 2, true).is_empty(), "a kernel write was told into it");
+        assert_eq!(cool(c, c + 1, true), [(c, c + 1)]);
+        assert_eq!(cool(b, b + 2, false), [(b, b + 2)], "buffers are cooled all the same");
+        crate::shadow::title_memory_protection(q, BLOCK, PAGE_READWRITE | 0x2000);
+        assert!(crate::shadow::gpu_intended(q as u64, BLOCK as u64));
+        crate::shadow::title_memory_protection(q, BLOCK, PAGE_READWRITE);
+        assert!(!crate::shadow::gpu_intended(q as u64, BLOCK as u64));
+        free(p, 2);
+        free(q, 1);
+    }
+
     /// A change of protection the title makes finds its memory as it left it.
     #[test]
     fn the_titles_change_of_protection_warms_first() {
         let _one = crate::watch::one_view_test();
         crate::watch::install();
         let (p, b) = memory(2, PAGE_READWRITE);
-        assert_eq!(cool(b, b + 2), [(b, b + 2)]);
+        assert_eq!(cool(b, b + 2, false), [(b, b + 2)]);
         crate::watch::title_memory_protecting(p, BLOCK);
         assert_eq!(protection(p), PAGE_READWRITE);
         assert!(!COLD.any(b, b + 1) && COLD.any(b + 1, b + 2));
