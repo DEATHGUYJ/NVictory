@@ -181,6 +181,14 @@ pub struct Summary {
     /// The slowest and quickest whole second.
     pub lowest: f64,
     pub highest: f64,
+    /// Frame times in milliseconds: the mean, the median, and the frame 99 %
+    /// are quicker than (the 1 % low's).
+    pub mean_ms: f64,
+    pub median_ms: f64,
+    pub p99_ms: f64,
+    /// The share of frames, in percent, that took over 50 and over 100 ms.
+    pub over_50ms: f64,
+    pub over_100ms: f64,
 }
 
 impl Recorder {
@@ -230,6 +238,7 @@ impl Recorder {
         if highest == 0.0 {
             (lowest, highest) = (average, average);
         }
+        let share = |ms: f64| 100.0 * frames.iter().filter(|&&dt| dt * 1000.0 > ms).count() as f64 / frames.len() as f64;
         Some(Summary {
             seconds,
             frames: frames.len(),
@@ -237,6 +246,11 @@ impl Recorder {
             low_1pct: 1.0 / slow,
             lowest,
             highest,
+            mean_ms: 1000.0 * seconds / frames.len() as f64,
+            median_ms: 1000.0 * sorted[sorted.len() / 2],
+            p99_ms: 1000.0 * slow,
+            over_50ms: share(50.0),
+            over_100ms: share(100.0),
         })
     }
 }
@@ -263,6 +277,20 @@ mod tests {
         assert!(!enter_down(1.05));
         assert!(enter_down(5.05) && !enter_down(5.5) && enter_down(64.1));
         assert!(!enter_down(65.05));
+    }
+
+    #[test]
+    fn frame_times_and_long_frames_are_counted() {
+        let mut r = Recorder::default();
+        (0..90).for_each(|_| r.add(0.040));
+        (0..8).for_each(|_| r.add(0.060));
+        (0..2).for_each(|_| r.add(0.120));
+        let s = r.summary_skipping(0.0).unwrap();
+        assert_eq!(s.frames, 100);
+        assert!((s.mean_ms - (90.0 * 40.0 + 8.0 * 60.0 + 2.0 * 120.0) / 100.0).abs() < 1e-6);
+        assert!((s.median_ms - 40.0).abs() < 1e-6);
+        assert!((s.p99_ms - 120.0).abs() < 1e-6);
+        assert!((s.over_50ms - 10.0).abs() < 1e-6 && (s.over_100ms - 2.0).abs() < 1e-6);
     }
 
     #[test]

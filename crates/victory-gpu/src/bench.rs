@@ -87,8 +87,19 @@ pub(crate) fn finish() -> ! {
         };
         if let Some(s) = summary {
             text.push_str(&format!(
-                "seconds={:.0}\nframes={}\naverage={:.1}\nlow_1pct={:.1}\nlowest={:.1}\nhighest={:.1}\n",
-                s.seconds, s.frames, s.average, s.low_1pct, s.lowest, s.highest
+                "seconds={:.0}\nframes={}\naverage={:.1}\nlow_1pct={:.1}\nlowest={:.1}\nhighest={:.1}\n\
+                 mean_ms={:.1}\nmedian_ms={:.1}\np99_ms={:.1}\nover_50ms_pct={:.1}\nover_100ms_pct={:.1}\n",
+                s.seconds,
+                s.frames,
+                s.average,
+                s.low_1pct,
+                s.lowest,
+                s.highest,
+                s.mean_ms,
+                s.median_ms,
+                s.p99_ms,
+                s.over_50ms,
+                s.over_100ms
             ));
         }
         let gb = |b: u64| b as f64 / f64::from(1u32 << 30);

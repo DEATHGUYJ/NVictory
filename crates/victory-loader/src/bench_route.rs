@@ -118,7 +118,9 @@ const SETTLE: Duration = Duration::from_secs(15);
 const REACHED_M: f32 = 40.0;
 const LEG_LIMIT: Duration = Duration::from_secs(180);
 /// The longest the drive's start waits for the ground to stream in.
-const GROUND_WAIT: Duration = Duration::from_secs(60);
+// (180 s here: on an RTX 3080 under Windows the start in the hills did not
+// stream in within 60 s, where upstream allowed 60.)
+const GROUND_WAIT: Duration = Duration::from_secs(180);
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
