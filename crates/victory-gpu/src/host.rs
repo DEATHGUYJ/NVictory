@@ -3614,6 +3614,31 @@ impl<T> Spare<T> {
         out
     }
 
+    /// As [`Spare::trim_to`], but only things that were kept, never asked
+    /// for, since the last trim go: at most the fewest bytes kept since then
+    /// ([`Spare::low`]), the oldest first, and a new window begins. With
+    /// [`trim_idle_only`] the trims of the PC's memory pressure are these:
+    /// the old ones cut the spares to their floor every second the pressure
+    /// lasted, and the lists made what they needed anew at once, each new
+    /// buffer waited for while the driver paged (downtown, 2026-12-07: 300
+    /// to 400 scratch chunks made in the 12 s of each pressure, the
+    /// translators' driver calls queued behind those waits).
+    fn trim_idle_to(&mut self, most: u64) -> Vec<(T, u64)> {
+        let mut out = Vec::new();
+        let mut idle = self.low;
+        while self.bytes > most
+            && let Some(&(_, size)) = self.kept.first()
+            && size <= idle
+        {
+            let (thing, size) = self.kept.remove(0);
+            idle -= size;
+            self.bytes -= size;
+            out.push((thing, size));
+        }
+        self.low = self.bytes;
+        out
+    }
+
     /// Release the oldest prefix down to the pressure limit. Preserve the
     /// most recently returned chunks and their order for exact-size reuse.
     fn trim_to(&mut self, most: u64) -> Vec<(T, u64)> {
@@ -3928,9 +3953,22 @@ fn give_uploads(pooled: Vec<(Chunk, u64, bool)>) {
 fn trim_spare_uploads() {
     let most = spare_trim_to(keeps_under_pressure(), crate::residency::critical_commit());
     for spare in &UPLOAD_SPARE {
-        let freed = spare.lock().unwrap_or_else(|e| e.into_inner()).trim_to(most);
+        let freed = {
+            let mut spare = spare.lock().unwrap_or_else(|e| e.into_inner());
+            if most != 0 && trim_idle_only() { spare.trim_idle_to(most) } else { spare.trim_to(most) }
+        };
         drop(freed); // Release D3D12 objects outside the lock.
     }
+}
+
+/// Whether the trims of the PC's memory pressure let go only spares no one
+/// took since the last trim ([`Spare::trim_idle_to`]; `VICTORY_TRIM_IDLE_ONLY=0`:
+/// down to the floor every time, as before), and leave the spare card
+/// buffers ([`uav_pool`]), which are the card's memory and not the PC's, to
+/// the card's own pressure. When commit is critical everything goes, as before.
+pub(crate) fn trim_idle_only() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TRIM_IDLE_ONLY").is_none_or(|v| v != "0"))
 }
 
 /// The bytes spares of copy sources are trimmed to. With plenty of the PC's
@@ -3965,15 +4003,25 @@ fn keeps_under_pressure() -> bool {
 
 /// [`trim_spare_chunks`] for a hard flush (F7).
 pub(crate) fn drop_spare_chunks() {
-    trim_spare_chunks();
+    trim_spare_chunks_with(true);
 }
 
 /// Drops spare scratch chunks kept idle when host memory is pressured (down
-/// to [`spare_trim_to`]'s line, over both pools).
+/// to [`spare_trim_to`]'s line, over both pools; with [`trim_idle_only`] only
+/// those no list took since the last trim).
 /// Returns the bytes freed; zero if the pools were already empty.
 pub fn trim_spare_chunks() -> u64 {
-    uav_pool::trim_uav_spare_pressure();
-    let mut left = spare_trim_to(keeps_under_pressure(), crate::residency::critical_commit());
+    trim_spare_chunks_with(false)
+}
+
+/// [`trim_spare_chunks`]; `hard` (a flush) down to the line whatever was taken.
+fn trim_spare_chunks_with(hard: bool) -> u64 {
+    let critical = crate::residency::critical_commit();
+    let idle_only = !hard && !critical && trim_idle_only();
+    if !idle_only {
+        uav_pool::trim_uav_spare_pressure();
+    }
+    let mut left = spare_trim_to(keeps_under_pressure(), critical);
     let mut freed: Vec<(Chunk, u64)> = Vec::new();
     for pool in [&SPARE, &SPARE_SHARED] {
         let mut spare = pool.lock().unwrap_or_else(|e| e.into_inner());
@@ -3981,6 +4029,9 @@ pub fn trim_spare_chunks() -> u64 {
             spare.bytes = 0;
             spare.low = 0;
             freed.append(&mut spare.kept);
+        } else if idle_only {
+            freed.append(&mut spare.trim_idle_to(left));
+            left = left.saturating_sub(spare.bytes);
         } else {
             // The chunks given last are kept.
             while spare.bytes > left && !spare.kept.is_empty() {
@@ -20511,6 +20562,33 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
             list.close();
             list.reset();
         }
+    }
+
+    /// Under pressure only what sat unused since the last trim goes, the
+    /// oldest first: what lists took meanwhile stays, and the first trim
+    /// (no window yet) lets nothing go.
+    #[test]
+    fn pressure_trims_let_go_only_what_no_one_took() {
+        use crate::host::Spare;
+        let mut spare: Spare<u32> = Spare::new();
+        for i in 0..4 {
+            assert_eq!(spare.give(i, 10, u64::MAX), None);
+        }
+        // No window yet: nothing goes, and one begins at 40 bytes.
+        assert!(spare.trim_idle_to(0).is_empty());
+        assert_eq!(spare.bytes, 40);
+        // Two taken (the low mark falls to 20), given back.
+        let (a, b) = (spare.take(10).unwrap(), spare.take(10).unwrap());
+        assert_eq!(spare.bytes, 20);
+        assert_eq!(spare.give(a, 10, u64::MAX), None);
+        assert_eq!(spare.give(b, 10, u64::MAX), None);
+        // 20 bytes sat unused: the two oldest go, however low the line.
+        let gone = spare.trim_idle_to(0);
+        assert_eq!(gone.iter().map(|g| g.0).collect::<Vec<_>>(), vec![0, 1]);
+        assert_eq!(spare.bytes, 20);
+        // Nothing taken since: the rest goes down to the line.
+        assert_eq!(spare.trim_idle_to(10).len(), 1);
+        assert_eq!(spare.bytes, 10);
     }
 
     #[test]

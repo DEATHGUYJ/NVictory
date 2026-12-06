@@ -235,12 +235,13 @@ pub(super) fn trim_uav_spare_pressure() {
 /// and advances the 10-second idle-watermark window when `allocator_trim` is on.
 pub(super) fn sweep_uav_spare() {
     let (vram_high, vram_critical) = high_vram_usage();
-    if crate::residency::critical_commit()
-        || vram_critical
-        || (crate::residency::pressured() && !keeps_under_pressure())
-    {
+    // (With `trim_idle_only` the PC's memory pressure leaves these alone: they
+    // are the card's memory, and cut every second it lasted they were made
+    // again at once, each waited for while the driver paged.)
+    let host_pressure = crate::residency::pressured() && !trim_idle_only();
+    if crate::residency::critical_commit() || vram_critical || (host_pressure && !keeps_under_pressure()) {
         trim_uav_spare_to(0);
-    } else if crate::residency::pressured() || vram_high {
+    } else if host_pressure || vram_high {
         trim_uav_spare_to(UAV_SPARE_WARM_FLOOR);
     } else {
         maybe_window_trim();

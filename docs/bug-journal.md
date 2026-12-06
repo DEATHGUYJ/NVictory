@@ -1,5 +1,18 @@
 # GPU residency bug journal
 
+## 2026-12-07, local time
+
+- **Memory-pressure trims made the buffers they freed again, under the driver's lock.** With about 1 GB of
+  the PC's memory free (Series X downtown, 32 GB PC), pressure came and went; while it lasted the sweep cut
+  the spare scratch chunks to the 16 MiB floor every second and emptied the spare card buffers
+  (`keeps_under_pressure` wants 8 GiB free). Lists made them again at once: 300-400 scratch chunks in
+  each 12 s of pressure, each `MakeResident`'d ~10 ms while the driver paged. The release sampler showed
+  the six list translators waiting on one NVIDIA driver critical section about as long as they ran
+  (copies, alias copies, list resets, buffer creation), its holders waiting on the paging fence. Pressure
+  trims now let go only spares no one took since the last trim (`Spare::trim_idle_to`), and leave the card
+  buffers, which are not the PC's memory, to the card's pressure (`VICTORY_TRIM_IDLE_ONLY=0`: as before).
+  Downtown +5.3 %, 1 % low +10.4 % (three pairs).
+
 ## 2026-12-06, local time
 
 - **The CI gates failed on `combined`.** `cargo clippy --workspace --all-targets -- -D warnings`
