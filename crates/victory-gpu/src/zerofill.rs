@@ -106,6 +106,17 @@ unsafe extern "system-unwind" fn fill(to: *mut u8, byte: i32, n: usize) -> *mut 
 /// The title's own allocations: first byte to past the last.
 static TITLE: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
 
+/// The title's own allocations ([`TITLE`]) as they are now, for the memory
+/// census; `None` while they are not recorded ([`mode`] below 2).
+pub(crate) fn title_ranges() -> Option<BTreeMap<usize, usize>> {
+    (mode() >= 2).then(|| TITLE.lock().unwrap_or_else(|e| e.into_inner()).clone())
+}
+
+/// Whether `at` lies in one of `ranges` ([`title_ranges`]).
+pub(crate) fn in_ranges(ranges: &BTreeMap<usize, usize>, at: usize) -> bool {
+    ranges.range(..=at).next_back().is_some_and(|(_, &end)| end > at)
+}
+
 /// For the memory line: who made the allocation at `at`, if known: " (title)" for the title's
 /// `XMemVirtualAlloc`s (while [`mode`] is 2), else what the layer knows of it.
 pub(crate) fn owner_of(at: usize, len: usize) -> String {

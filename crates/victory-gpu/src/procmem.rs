@@ -8,9 +8,11 @@
 //!
 //! - private pages and pages of sections at console addresses (below 1 TiB:
 //!   the title's own heaps and its page views, as `copystat`'s memory map
-//!   takes them);
-//! - private and mapped pages at host addresses (the layer's heap, thread
-//!   stacks, the card's driver, our mapped files, DirectStorage's views);
+//!   takes them; with the title's allocations recorded, `VICTORY_ZERO_FILL=2`,
+//!   only those in one of them);
+//! - private and mapped pages at host addresses, that is everywhere else (the
+//!   layer's heap, thread stacks, the card's driver, our mapped files,
+//!   DirectStorage's views; on Windows much of it below 1 TiB too);
 //! - images (the title's executable, its libraries, the system's).
 //!
 //! Beside them the counters of what the layer holds in its own memory that
@@ -255,7 +257,15 @@ fn census() -> (Census, std::time::Duration, std::time::Duration) {
         return (census.clone(), *took, at.elapsed());
     }
     let started = std::time::Instant::now();
-    let census = tally(committed_regions(), |at| at < HOST);
+    // The title's own: below 1 TiB and, where its allocations are recorded
+    // (`VICTORY_ZERO_FILL=2`), in one of them. On Windows the layer's heap,
+    // its host copies and the driver's memory land below 1 TiB too (an
+    // RTX 3080 PC, 2026-12-07: "0 MB private at host addresses", with
+    // regions of 1,022, 637 and 440 MB of ours among the title's).
+    let title = crate::zerofill::title_ranges();
+    let census = tally(committed_regions(), |at| {
+        at < HOST && title.as_ref().is_none_or(|t| crate::zerofill::in_ranges(t, at))
+    });
     let took = started.elapsed();
     *last = Some((std::time::Instant::now(), took, census.clone()));
     (census, took, std::time::Duration::ZERO)
