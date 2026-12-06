@@ -106,15 +106,26 @@ fn band(at: usize) -> usize {
     BANDS.iter().filter(|&&b| at >= b).count()
 }
 
-/// Sorts committed `regions` by owner; `in_title` says whether an address
-/// is the title's (a console address).
-pub(crate) fn tally(regions: impl IntoIterator<Item = Region>, in_title: impl Fn(usize) -> bool) -> Census {
+/// Whether a region of `kind` at `at` is the title's own: below 1 TiB and,
+/// for private pages with the title's allocations recorded (`ranges`,
+/// `VICTORY_ZERO_FILL=2`), in one of them. On Windows the layer's heap, its
+/// host copies and the driver's memory land below 1 TiB too (an RTX 3080 PC,
+/// 2026-12-07: "0 MB private at host addresses"). Mapped pages keep the
+/// address rule: the title's page views are not in its `XMemVirtualAlloc`
+/// ranges.
+fn is_title(at: usize, kind: Kind, ranges: Option<&std::collections::BTreeMap<usize, usize>>) -> bool {
+    at < HOST && (kind != Kind::Private || ranges.is_none_or(|t| crate::zerofill::in_ranges(t, at)))
+}
+
+/// Sorts committed `regions` by owner; `in_title` says whether a region of a
+/// kind at an address is the title's ([`is_title`]).
+pub(crate) fn tally(regions: impl IntoIterator<Item = Region>, in_title: impl Fn(usize, Kind) -> bool) -> Census {
     let mut c = Census::default();
     let mut by_allocation: std::collections::HashMap<usize, u64> = std::collections::HashMap::new();
     let mut ours: std::collections::HashMap<usize, u64> = std::collections::HashMap::new();
     for r in regions {
         c.regions += 1;
-        let title = r.kind != Kind::Image && in_title(r.base);
+        let title = r.kind != Kind::Image && in_title(r.base, r.kind);
         if title {
             c.bands[band(r.base)][usize::from(r.kind == Kind::Mapped)] += r.size;
             if band(r.base) == 1 && r.kind == Kind::Private {
@@ -268,15 +279,8 @@ fn census() -> (Census, std::time::Duration, std::time::Duration) {
         return (census.clone(), *took, at.elapsed());
     }
     let started = std::time::Instant::now();
-    // The title's own: below 1 TiB and, where its allocations are recorded
-    // (`VICTORY_ZERO_FILL=2`), in one of them. On Windows the layer's heap,
-    // its host copies and the driver's memory land below 1 TiB too (an
-    // RTX 3080 PC, 2026-12-07: "0 MB private at host addresses", with
-    // regions of 1,022, 637 and 440 MB of ours among the title's).
     let title = crate::zerofill::title_ranges();
-    let census = tally(committed_regions(), |at| {
-        at < HOST && title.as_ref().is_none_or(|t| crate::zerofill::in_ranges(t, at))
-    });
+    let census = tally(committed_regions(), |at, kind| is_title(at, kind, title.as_ref()));
     let took = started.elapsed();
     *last = Some((std::time::Instant::now(), took, census.clone()));
     (census, took, std::time::Duration::ZERO)
@@ -544,7 +548,7 @@ mod tests {
                 region(0x30000, 50, Kind::Image),
                 region(0x4000, 60, Kind::Image),
             ],
-            title,
+            |at, _| title(at),
         );
         assert_eq!(c.private, [10, 30]);
         assert_eq!(c.mapped, [20, 40]);
@@ -552,14 +556,28 @@ mod tests {
         assert_eq!(c.regions, 6);
     }
 
+    /// With the title's allocations recorded, private pages outside them are
+    /// ours wherever they lie; mapped pages below 1 TiB stay the title's (its
+    /// page views lie outside those ranges), and without a record the address
+    /// alone decides, as before.
+    #[test]
+    fn private_pages_are_the_titles_only_in_its_allocations() {
+        let ranges: std::collections::BTreeMap<usize, usize> = [(0x1_0000_0000, 0x2_0000_0000)].into();
+        assert!(is_title(0x1_8000_0000, Kind::Private, Some(&ranges)));
+        assert!(!is_title(0xe_1c80_0000, Kind::Private, Some(&ranges)), "ours below 1 TiB");
+        assert!(is_title(0xe_1c80_0000, Kind::Mapped, Some(&ranges)), "a page view of the title's");
+        assert!(!is_title(HOST + 0x1000, Kind::Mapped, Some(&ranges)));
+        assert!(is_title(0xe_1c80_0000, Kind::Private, None), "no record: the address rule");
+    }
+
     #[test]
     fn the_largest_regions_at_host_addresses_are_named_in_order() {
-        let c = tally((0..10).map(|i| region(0x10_0000 + i * 0x1000, (i as u64 % 5) * 7 + 1, Kind::Private)), |_| false);
+        let c = tally((0..10).map(|i| region(0x10_0000 + i * 0x1000, (i as u64 % 5) * 7 + 1, Kind::Private)), |_, _| false);
         let sizes: Vec<u64> = c.biggest.iter().map(|b| b.1).collect();
         assert_eq!(sizes.len(), BIGGEST);
         assert!(sizes.windows(2).all(|w| w[0] >= w[1]), "{sizes:?}");
         assert_eq!(sizes[0], 29);
-        let inside = tally([region(0x10, 1 << 30, Kind::Private)], |_| true);
+        let inside = tally([region(0x10, 1 << 30, Kind::Private)], |_, _| true);
         assert!(inside.biggest.is_empty(), "the title's own are not asked about");
         assert!(inside.ours_allocations.is_empty());
         // Ours are summed by allocation (`region` gives each its own base).
@@ -571,7 +589,7 @@ mod tests {
     fn a_walk_of_this_process_finds_what_it_holds() {
         // (black_box: a release build would leave out a vector nothing reads.)
         let big = std::hint::black_box(vec![1u8; 64 << 20]);
-        let c = tally(committed_regions(), |_| false);
+        let c = tally(committed_regions(), |_, _| false);
         assert!(c.private[1] >= 64 << 20, "{} MB private", c.private[1] >> 20);
         assert!(c.image > 0);
         assert!(c.regions > 10);
