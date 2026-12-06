@@ -910,7 +910,18 @@ impl Driver {
                         let me = player()?;
                         teleport(me, x + 3.0, y, z + 1.0)?;
                         freeze(me, false)?;
-                        Phase::FlySpawn(spawn_blista(x, y, z + 0.5, 0.0)?)
+                        match spawn_blista(x, y, z + 0.5, 0.0) {
+                            Ok(spawning) => Phase::FlySpawn(spawning),
+                            // (A script thread without the vehicle task type:
+                            // the same flight, the player on foot.)
+                            Err(e @ RouteError::Failed(_)) => {
+                                tracing::warn!("bench route: downtown: {e}; flying the player on foot");
+                                let flight = start_flight(me)?;
+                                self.started = true;
+                                Phase::Fly(flight)
+                            }
+                            Err(e) => return Err(e),
+                        }
                     }
                     None if since.elapsed() > FLY_GROUND_WAIT => {
                         // The place is the same either way, and its first
@@ -925,21 +936,39 @@ impl Driver {
                         let me = player()?;
                         teleport(me, x + 3.0, y, z + 1.0)?;
                         freeze(me, false)?;
-                        Phase::FlySpawn(spawn_blista(x, y, z + 0.5, 0.0)?)
+                        match spawn_blista(x, y, z + 0.5, 0.0) {
+                            Ok(spawning) => Phase::FlySpawn(spawning),
+                            // (A script thread without the vehicle task type:
+                            // the same flight, the player on foot.)
+                            Err(e @ RouteError::Failed(_)) => {
+                                tracing::warn!("bench route: downtown: {e}; flying the player on foot");
+                                let flight = start_flight(me)?;
+                                self.started = true;
+                                Phase::Fly(flight)
+                            }
+                            Err(e) => return Err(e),
+                        }
                     }
                     None => Phase::FlyGround(since),
                 }
             }
             Phase::FlySpawn(mut spawning) => {
                 let me = player()?;
-                match spawning.poll()? {
-                    None => Phase::FlySpawn(spawning),
-                    Some(car) => {
+                match spawning.poll() {
+                    Ok(None) => Phase::FlySpawn(spawning),
+                    Ok(Some(car)) => {
                         seat(me, car)?;
                         let flight = start_flight(car)?;
                         self.started = true;
                         Phase::Fly(flight)
                     }
+                    Err(e @ RouteError::Failed(_)) => {
+                        tracing::warn!("bench route: downtown: {e}; flying the player on foot");
+                        let flight = start_flight(me)?;
+                        self.started = true;
+                        Phase::Fly(flight)
+                    }
+                    Err(e) => return Err(e),
                 }
             }
             Phase::Fly(mut flight) => {
