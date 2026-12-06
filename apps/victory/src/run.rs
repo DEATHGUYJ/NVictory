@@ -719,6 +719,19 @@ pub fn run(
             // SAFETY: as above.
             unsafe { victory_loader::range_allocator::apply(image.base(), size) };
         }
+        // The title's statements that a range of its graphics heap is
+        // written (VICTORY_HEAP_FEED=1 or VICTORY_HEAP_CHECK=1): 17 of its
+        // functions detoured (`crate::heap_events`, from larp), heard by
+        // `victory_gpu::heapfeed`. Each function's first bytes are compared
+        // before its hook goes in; a mismatch leaves the rest out.
+        #[cfg(windows)]
+        if victory_hle::heapfeed::asked() {
+            crate::heap_events::heap_events(image.base());
+            println!(
+                "heap feed      {}",
+                if victory_hle::heapfeed::on() { "the title's announcements of its graphics heap are heard" } else { "off: a hook did not go in (see the log)" }
+            );
+        }
         // A fixed benchmark route (VICTORY_BENCH_ROUTE=downtown|drive, off
         // without it): the game's script tick hooked to take the player
         // along (`victory_loader::bench_route`; lobomfz/VIctory-xmem #554).

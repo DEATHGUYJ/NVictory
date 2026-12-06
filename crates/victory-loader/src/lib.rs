@@ -34,6 +34,8 @@ pub mod heap_sites;
 pub mod frame_rate;
 #[cfg(windows)]
 pub mod bench_route;
+#[cfg(windows)]
+pub mod detour;
 pub mod prepare;
 pub mod range_allocator;
 #[cfg(any(windows, test))]

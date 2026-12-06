@@ -4,6 +4,10 @@
 //! the user's cache directory (outside the repository).
 
 mod census;
+#[cfg(windows)]
+mod heap_events;
+#[cfg(windows)]
+mod heap_table;
 mod inspect;
 #[cfg(windows)]
 mod play;

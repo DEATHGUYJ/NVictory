@@ -82,6 +82,7 @@ mod gpudetile;
 mod heap_marks;
 #[cfg(windows)]
 pub mod heap_hooks;
+pub mod heapfeed;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]

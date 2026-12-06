@@ -7370,6 +7370,60 @@ impl Shadow {
         if from >= to {
             return 0;
         }
+        // The title's graphics heap fed from its announcements
+        // (`VICTORY_HEAP_FEED=1`, `crate::heapfeed`): the copy that holds its
+        // whole span takes the ranges announced since it last took them, and
+        // the write watch is not asked there. What lies outside the span is
+        // as before.
+        if let Some((lo, hi)) = crate::heapfeed::span()
+            && start <= lo
+            && hi <= end
+            && from < hi
+            && to > lo
+        {
+            let mut n = 0;
+            if from < lo {
+                n += self.update_ranges(from, lo - from);
+            }
+            if to > hi {
+                n += self.update_ranges(hi, to - hi);
+            }
+            if crate::heapfeed::has_pending() {
+                // Not over ranges shaders are writing (as below): those parts
+                // stay pending for a later taking.
+                let busy: Vec<(usize, usize)> = if self.has_pending.load(Ordering::Acquire) {
+                    let mut busy: Vec<(usize, usize)> = self
+                        .pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .copied()
+                        .filter(|&(a, e)| a < hi && e > lo)
+                        .collect();
+                    busy.sort_unstable();
+                    busy
+                } else {
+                    Vec::new()
+                };
+                let mut held = Vec::new();
+                n += crate::heapfeed::taking(|| {
+                    let mut n = 0;
+                    for (a, b) in crate::heapfeed::take_pending(lo, hi) {
+                        if busy.iter().any(|&(x, y)| x < b && y > a) {
+                            for (x, y) in crate::heapfeed::without(a, b, &busy) {
+                                n += self.take(x, y, true);
+                            }
+                            held.extend(busy.iter().map(|&(x, y)| (x.max(a), y.min(b))).filter(|&(x, y)| x < y));
+                        } else {
+                            n += self.take(a, b, true);
+                        }
+                    }
+                    n
+                });
+                crate::heapfeed::again(&held);
+            }
+            return n;
+        }
         if self.has_pending.load(Ordering::Acquire) {
             let mut busy: Vec<(usize, usize)> = self
                 .pending
@@ -7417,6 +7471,20 @@ impl Shadow {
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
             return true;
+        }
+        // The fed heap ([`Shadow::update`]): new is what was announced.
+        if let Some((lo, hi)) = crate::heapfeed::span()
+            && start <= lo
+            && hi <= end
+            && from < hi
+            && to > lo
+        {
+            if crate::heapfeed::has_pending() {
+                return false;
+            }
+            if from >= lo && to <= hi {
+                return true;
+            }
         }
         if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
             return false;
@@ -8145,6 +8213,7 @@ impl Shadow {
                 marks.1[p / 64] |= 1 << (p % 64);
             }
             pull.ranges.lock().unwrap_or_else(|e| e.into_inner()).push((from - start, to - start));
+            crate::heapfeed::pulled(from, to - from);
         }
         self.changed(from - start, to - start);
         if !card.touched.swap(true, Ordering::AcqRel)

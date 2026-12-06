@@ -50,6 +50,7 @@ pub mod runtime;
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
 pub use victory_gpu::console;
+pub use victory_gpu::heapfeed;
 /// The title's acceleration-structure builder, watched for sizes answered
 /// at its call (`VICTORY_BVH_SIZE_ANSWER`).
 #[cfg(windows)]
