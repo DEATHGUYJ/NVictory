@@ -13,6 +13,10 @@
 /// runs of at least twice this.
 pub const SKIPPED_SECONDS: f64 = 60.0;
 
+/// Seconds at the start of a route left out of its figures: streaming and
+/// first-use work (lobomfz/VIctory-xmem 24abbb25c).
+pub const ROUTE_SKIPPED_SECONDS: f64 = 30.0;
+
 /// Whether this process is a benchmark run.
 pub fn running() -> bool {
     // (Asked at every present: read once.)
@@ -98,16 +102,55 @@ pub fn route() -> Option<Route> {
     })
 }
 
-static ROUTE_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static ROUTE_STATE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(RouteState::Pending as u8);
 
-/// The route is under way (or gave up): a benchmark run starts its clock.
-pub fn set_route_started() {
-    ROUTE_STARTED.store(true, std::sync::atomic::Ordering::Relaxed);
+/// How the route asked for stands in a benchmark run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum RouteState {
+    /// Asked for, not started yet.
+    Pending,
+    /// Under way at the end of the run.
+    Running,
+    /// Could not start: another build, a handler mismatch, or a fault before
+    /// the route began. A benchmark run then goes on as a normal one.
+    Failed,
+    /// Failed after setup had begun to change the world (time, weather,
+    /// invincibility, player position). The run is not a normal free-roam
+    /// benchmark and its figures are not comparable.
+    FailedAfterSetup,
+    /// Ran, then stopped early.
+    Stopped,
 }
 
-/// Whether the route asked for has started (or gave up).
-pub fn route_started() -> bool {
-    ROUTE_STARTED.load(std::sync::atomic::Ordering::Relaxed)
+/// Sets how the route stands.
+pub fn set_route_state(state: RouteState) {
+    ROUTE_STATE.store(state as u8, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// How the route asked for stands.
+pub fn route_state() -> RouteState {
+    match ROUTE_STATE.load(std::sync::atomic::Ordering::Relaxed) {
+        x if x == RouteState::Running as u8 => RouteState::Running,
+        x if x == RouteState::Failed as u8 => RouteState::Failed,
+        x if x == RouteState::FailedAfterSetup as u8 => RouteState::FailedAfterSetup,
+        x if x == RouteState::Stopped as u8 => RouteState::Stopped,
+        _ => RouteState::Pending,
+    }
+}
+
+/// Starts the route only if it is still pending. A concurrent failure (for
+/// example the benchmark's wait timeout) wins; the caller must stop.
+pub fn try_start_route() -> bool {
+    ROUTE_STATE
+        .compare_exchange(
+            RouteState::Pending as u8,
+            RouteState::Running as u8,
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+        )
+        .is_ok()
 }
 
 /// The `downtown` flight: the square's corner (x, y), the ground height the
@@ -119,12 +162,11 @@ pub const DOWNTOWN_SIDE: f32 = 2400.0;
 pub const DOWNTOWN_SPEED: f32 = 30.0;
 pub const DOWNTOWN_UP: f32 = 40.0;
 
-/// The `drive` loop's waypoints (absolute map x, y), driven in order and
-/// around again; the car starts at the first, facing the second. Points the
-/// game's AI was seen to reach on its roads (a dirt road in the hills): off
-/// the road network its route finding stalls.
-pub const DRIVE_WAYPOINTS: [(f32, f32); 3] =
-    [(-2556.0, 6948.0), (-2399.0, 7172.0), (-2566.0, 7202.0)];
+/// The `drive` route's two points (absolute map x, y), driven in order and
+/// around again; the car starts at the first, facing the second. The second
+/// is a vehicle-node point, but the AI may take different roads to it; the
+/// route is experimental and its scenes are not comparable between runs.
+pub const DRIVE_WAYPOINTS: [(f32, f32); 2] = [(-2556.0, 6948.0), (-2405.0, 6862.5)];
 
 /// The game's heading (degrees, 0 north, counter-clockwise) of travel from
 /// `from` to `to`.
@@ -214,12 +256,27 @@ impl Recorder {
 
     /// The figures, leaving out the first `skip` seconds of frames.
     pub fn summary_skipping(&self, skip: f64) -> Option<Summary> {
+        self.summary_between(skip, None)
+    }
+
+    /// The figures, leaving out the first `skip` seconds and any frame that
+    /// starts at or after `end` seconds.
+    pub fn summary_between(&self, skip: f64, end: Option<f64>) -> Option<Summary> {
         let mut at = 0.0;
-        let first = self.frames.iter().position(|dt| {
-            at += dt;
-            at > skip
-        })?;
-        let frames = &self.frames[first..];
+        let kept: Vec<f64> = self
+            .frames
+            .iter()
+            .copied()
+            .filter(|dt| {
+                let start = at;
+                at += dt;
+                at > skip && end.is_none_or(|end| start < end)
+            })
+            .collect();
+        if kept.is_empty() {
+            return None;
+        }
+        let frames = &kept[..];
         let seconds: f64 = frames.iter().sum();
         let average = frames.len() as f64 / seconds;
         let mut sorted = frames.to_vec();

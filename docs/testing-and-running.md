@@ -89,6 +89,13 @@ from a save in the world with these switches (with `scripts\test-run.ps1 ... -Mo
 | `VICTORY_BENCH_MINUTES=<n>` | Minutes timed from the route's start (15 s after the world appears). |
 | `VICTORY_BENCH_DIR=<folder>` | Where `bench_stats.txt` is written. |
 
+`downtown` first holds the player at its corner (45 m up, by the airport) while the area streams in,
+up to 45 s, then puts the player in a car there and starts the clock. The first 30 s of the route are
+left out of its figures (streaming and first use, as lobomfz/VIctory-xmem does since `24abbb25c`).
+`route_status` in the figures says how the route went: `ran`; `stopped` (counted up to the stop);
+`failed` (the run was timed as a normal one); `failed_after_setup` (with `route_invalid=1`: the
+world was changed and the figures compare with nothing). Count only runs that say `ran`.
+
 When the time is up the game writes `bench_stats.txt` and closes itself. It holds the route and
 seconds, average fps, 1 % low, the slowest and quickest second, mean, median and 99th-percentile frame
 time in ms, the share of frames over 50 ms and over 100 ms, and peak video and process memory.
