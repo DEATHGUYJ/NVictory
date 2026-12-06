@@ -99,6 +99,8 @@ or out without a new build.
 | **Batched refresh guards** (`VICTORY_GUARD_BATCH`) | foxhound `8ecf5ab5` (its port of trustno1 `a6567e07`) | View memory a submission refreshes is guarded in one go. | No difference on this PC |
 | **The driver watch** (`VICTORY_DRIVER_WATCH`) | [uiliannn/VItoriaBr](https://github.com/uiliannn/VItoriaBr) | NVIDIA's event-log errors counted; the first turns a path under suspicion off. | — |
 | **Hardware ray tracing** (`VICTORY_HW_RT=1`, F1) | dyshay's PR #3706, ported from Leslie-d-a/VIctory-NVIDIA-HWRT and dakisback2 | The title's rays on the card's ray-tracing cores. | See the ray-tracing rows above |
+| **The title's range allocator made safe** (on; `VICTORY_RANGE_FIX=0`: as the title has it) | [lobomfz/VIctory-xmem](https://github.com/lobomfz/VIctory-xmem) `a8df01cd6` | The title's 16-bit range allocator checks a slot and resizes outside its own lock: two threads could link its free list into a cycle (the watchdog hang at `+0x2215c35` in long sessions) or a free node of -1. Its check and resize now run under that lock, and -1 is never a free node. | Applies cleanly to this executable; no hang in nine benchmark runs |
+| **Benchmark mode and fixed routes** (`VICTORY_BENCH=nort`, `VICTORY_BENCH_ROUTE=downtown\|drive`; [docs/testing-and-running.md](docs/testing-and-running.md#benchmark-runs)) | lobomfz/VIctory-xmem `293c6cc8b` and #554; frame-time and long-frame counters added here | The game takes the player along a fixed route (a flight over the densest part of the city, or a drive), times the frames, writes `bench_stats.txt` and closes itself, so runs can be compared like for like. | Every number below since 2026-12-05 comes from it |
 
 ### Tried here and left out (measured, no gain on this PC)
 
@@ -106,6 +108,18 @@ A faster texture hash (AES, from ProjectLeonida/mandy), caches of descriptor vie
 repeated table binds, sharing tables between lists, more joined submission parts, pulling smaller buffers,
 and making the card's heaviest shaders faster (skipping them outright changed nothing: the card is not
 what holds the frame). Details are in the commit history.
+
+Measured with the benchmark (Series X profile, 2560x1440 with DLSS Balanced, the downtown route, three
+minutes a run, the two sides run in turn in the same session); all are still in the tree, off:
+
+| Tried | From | Result |
+|---|---|---|
+| **The title's graphics heap fed from its own announcements** (`VICTORY_HEAP_FEED=1`; [docs/heap-feed.md](docs/heap-feed.md)) | [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp) | 16.18 against 16.10 fps over four pairs: no gain. One run in seven froze near its end. |
+| **Descriptor heap hooks** (`VICTORY_HEAP_HOOKS=1`) | In the tree | The submitting thread's wait for the heaps' records fell from 13.4 to 1-2 ms a frame, the frame rate did not move: 16.27 against 16.26 fps over six or seven runs a side. |
+| **The small graphics heap in place on an RTX 30 card** (`VICTORY_PORT_CONSTANTS=1`, off on Ampere by default) | In the tree | The card's idle gaps fell from 18.9 to 5.9 ms a frame, but its shaders then read the constants over PCIe (card time 39.5 to 65.1 ms): 14.3 against about 16.3 fps. |
+| **Cold memory** (`VICTORY_COLD=1`): blocks left untouched skip the write check | Created here | Slower: page protections split the title's allocations and slow every address-space call; 14.4 against about 16.7 fps. |
+| **The shader memory directory's faster lookup** (`VICTORY_DIRECTORY_FAST=1`) | lobomfz/VIctory-xmem `36df10805`, `da45c04c8` | 16.48 against 16.75 fps over six runs a side, 1 % low worse. |
+| **A late fence met by a signal already queued** (`VICTORY_LATE_FENCE=1`) | lobomfz/VIctory-xmem `9d72949c5` | Never fired in a downtown run. |
 
 ---
 
@@ -916,7 +930,11 @@ A tree of other people's work with a little on top; the history is kept.
   **[ProjectLeonida/mandy](https://github.com/ProjectLeonida/mandy)** ("Leonida Continued", the active
   continuation of this lineage), **[ReTerryDavis/ReVIctory](https://github.com/ReTerryDavis/ReVIctory)**
   (an AMD RDNA 4 fork) and **[lobomfz/VIctory-xmem](https://github.com/lobomfz/VIctory-xmem)**, whose
-  title memory read by the card directly (on Linux, with a patched driver) led to NVictory's GPU pull.
+  title memory read by the card directly (on Linux, with a patched driver) led to NVictory's GPU pull,
+  and whose range allocator fix and benchmark mode are carried here.
+- **[gamingwithhomie/larp](https://github.com/gamingwithhomie/larp)**: the detours into the title's own
+  code and the map of its graphics heap behind the heap feed (`VICTORY_HEAP_FEED`, off), and the
+  binoculars-scene hang fix that comes with them.
 - NVictory's own additions (GPU pull, threads that follow the title's priority, ray tracing with the
   cheap copy-back, the address placement that does not hang, and the rest listed under
   [Created for this build](#created-for-this-build)) are kept by [DEATHGUYJ](https://github.com/DEATHGUYJ);

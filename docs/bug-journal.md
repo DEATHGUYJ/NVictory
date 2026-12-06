@@ -1,5 +1,23 @@
 # GPU residency bug journal
 
+## 2026-12-06, local time
+
+- **The CI gates failed on `combined`.** `cargo clippy --workspace --all-targets -- -D warnings`
+  stopped at four errors, two of them in pushed code: an operator-precedence warning in `cold.rs`'s
+  summary line, and `late_fence_met` calling `unwrap_or_else` on an `Option` that is always `None`
+  in builds without the A/B switches. The switch's reading is now `late_fence_on`, in the form the
+  other A/B switches use. Both clippy gates and `cargo test --workspace` pass.
+- **One switch, two features.** `VICTORY_BUFFER_POOL` turned on both the block pool (`pool.rs`, on by
+  default with 24 GiB of RAM or more, off below for #1520) and the per-recording buffer recycler
+  (`host/recycle.rs`, off by default, on only at `1`). On a smaller PC the recycler could not be tried
+  without the pool #1520 turns off there. The recycler has a switch of its own now,
+  `VICTORY_BUFFER_RECYCLE` (`1` on, `0` off); unset, `VICTORY_BUFFER_POOL=1` still turns it on, so no
+  setting changes what it did.
+- **The heap feed could write over what shaders were writing.** With `VICTORY_HEAP_FEED=1` the
+  constants buffer took the announced ranges without the check the write watch's path makes for
+  ranges shaders are still writing; those parts now wait for a later taking. Its announcements also no
+  longer take the feed's lock outside the check ([docs/heap-feed.md](heap-feed.md)).
+
 ## 2026-11-30, local time
 
 - **The submission send spares were made again every second on a 32 GB PC.** 158d3177

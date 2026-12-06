@@ -77,6 +77,25 @@ wrong. Quit from the game's menu where you can.
 | Soak | 30 minutes | RAM and VRAM growth, device loss, long-run stutter. |
 | Capture | one frame | Where a slow frame spends its time (below). |
 
+### Benchmark runs
+
+For comparing two builds or two switches, a fixed route is steadier than play by hand. Start the game
+from a save in the world with these switches (with `scripts\test-run.ps1 ... -More @{...}`):
+
+| Switch | What it does |
+|---|---|
+| `VICTORY_BENCH=nort` | Benchmark mode. |
+| `VICTORY_BENCH_ROUTE=downtown` or `drive` | `downtown`: a flight 40 m up over a 2.4 km square of the city at 30 m/s. `drive`: the game drives a loop in the hills with traffic (it waits up to 180 s for the ground to load). |
+| `VICTORY_BENCH_MINUTES=<n>` | Minutes timed from the route's start (15 s after the world appears). |
+| `VICTORY_BENCH_DIR=<folder>` | Where `bench_stats.txt` is written. |
+
+When the time is up the game writes `bench_stats.txt` and closes itself. It holds the route and
+seconds, average fps, 1 % low, the slowest and quickest second, mean, median and 99th-percentile frame
+time in ms, the share of frames over 50 ms and over 100 ms, and peak video and process memory.
+
+To compare A and B, run them in turn (A, B, A, B, ...) in one session, three runs a side or more: from
+one day to the next the same build moved by about 1 fps here, more than most single changes.
+
 **One frame.** Record it in a `diag` build and replay it without the game: see [replay.md](replay.md)
 and foxhound's notes in [README-foxhound.md](README-foxhound.md).
 
