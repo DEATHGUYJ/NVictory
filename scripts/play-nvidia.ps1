@@ -189,6 +189,10 @@ $settings = @{
     VICTORY_WC_NO_BACK = '1'; VICTORY_WC_NO_BACK_MIN_KB = '1024'
     # The title's page-mapping copies kept without Windows views (no cutscene freezes at scene cuts)
     VICTORY_SOFT_VIEWS = 'copies'
+    # A change of the title's mappings holds only the pages it changes: reads of title memory elsewhere (the relay's
+    # landings, texture copies back, texture lookups) go on meanwhile. RTX 3080 + Ryzen 5 5600T, Series X, downtown
+    # benchmark, three interleaved pairs: 16.13 against 15.40 fps (+4.7 %), 1 % low 6.60 against 6.13 (2026-12-06).
+    VICTORY_RANGE_LOCK = '1'
     # Textures: pool with no blocks made ahead, 32 ms a pass, no catch-up; auto selects on-demand levels for <=8 GiB budgets
     VICTORY_TEXTURE_POOL = '1'; VICTORY_RIPE_BLOCKS = '0'; VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_TEXTURE_CATCHUP = '0'
     VICTORY_TEXTURE_STAGE_MS = '32'; VICTORY_LEVELS_ON_DEMAND = 'auto'

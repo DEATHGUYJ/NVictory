@@ -414,8 +414,16 @@ impl Target {
     pub(crate) fn new(resource: This) -> Option<Self> {
         // Keep the host copy independently of the title's resource lifetime.
         let copy = crate::resource::host_copy(resource)?;
-        let _mapping = crate::watch::title_memory_reading();
-        let (layout, at, size) = crate::resource::title_texture(resource)?;
+        // Where the texture is, then that range alone held still while it is
+        // looked at again and tracked (`VICTORY_RANGE_LOCK=1`: a change of
+        // mapping elsewhere does not hold this up; otherwise all of title
+        // memory, as before). A change of its place meanwhile: not tracked.
+        let (_, at, size) = crate::resource::title_texture(resource)?;
+        let _mapping = crate::watch::title_memory_reading_of(at, size);
+        let (layout, at_now, size_now) = crate::resource::title_texture(resource)?;
+        if (at_now, size_now) != (at, size) {
+            return None;
+        }
         let end = at.checked_add(size).filter(|&end| at != 0 && end > at)?;
         let ticket = track(resource as usize, at, end);
         Some(Self { copy, layout, ticket })
@@ -658,7 +666,11 @@ static OLD_BYTES_SAVED: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn land(back: &Back) {
     static COPIED: AtomicU64 = AtomicU64::new(0);
     static STALE: AtomicU64 = AtomicU64::new(0);
-    let _mapping = crate::watch::title_memory_reading();
+    // The range it lands in alone held still (`VICTORY_RANGE_LOCK=1`; all of
+    // title memory otherwise, as before): a change of mapping elsewhere does
+    // not hold the landing up.
+    let (held_at, held_end) = back.range();
+    let _mapping = crate::watch::title_memory_reading_of(held_at, held_end.saturating_sub(held_at));
     let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
     if !back.ticket.valid.load(Ordering::Acquire) {
         let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
