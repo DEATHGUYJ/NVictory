@@ -543,7 +543,7 @@ impl Cooler {
             d[BY_FAULT],
             d[BY_TELLING],
             d[CAUGHT],
-            self.cold.len() * BLOCK >> 20
+            (self.cold.len() * BLOCK) >> 20
         );
     }
 }

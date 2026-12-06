@@ -6580,6 +6580,16 @@ fn split<T>(lists: Vec<T>, order: Vec<usize>, cut: usize) -> Result<[Run<T>; 2],
     Ok([(a, x), (b, y)])
 }
 
+/// `VICTORY_LATE_FENCE=1` (or its A/B pick in builds that have them).
+fn late_fence_on() -> bool {
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
+    if let Some(on) = crate::ab::pick("VICTORY_LATE_FENCE") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LATE_FENCE").is_some_and(|v| v == "1"))
+}
+
 /// Whether a queue waiting for `fence` to reach `value` may go on now: a
 /// signal of it at least that high is in the line already ([`late_signal`]),
 /// so on the one host queue everything sent from here runs after the work
@@ -6588,13 +6598,7 @@ fn split<T>(lists: Vec<T>, order: Vec<usize>, cut: usize) -> Result<[Run<T>; 2],
 /// never with two host queues, whose order is not one line. Ported from
 /// lobomfz/VIctory-xmem 9d72949c5.
 pub(crate) fn late_fence_met(fence: crate::object::This, value: u64) -> bool {
-    #[cfg(any(feature = "diagnostics", feature = "ab"))]
-    let asked = crate::ab::pick("VICTORY_LATE_FENCE");
-    #[cfg(not(any(feature = "diagnostics", feature = "ab")))]
-    let asked: Option<bool> = None;
-    static ON: OnceLock<bool> = OnceLock::new();
-    let on = asked.unwrap_or_else(|| *ON.get_or_init(|| std::env::var_os("VICTORY_LATE_FENCE").is_some_and(|v| v == "1")));
-    if !on || !late() || two_queues::on() {
+    if !late_fence_on() || !late() || two_queues::on() {
         return false;
     }
     let met = line().line.iter().any(|item| matches!(item, Late::Signal(f, v) if f.as_this() == fence && *v >= value));
@@ -7613,7 +7617,7 @@ mod pacing;
 mod recycle;
 
 /// A buffer of at least `size` bytes for one recording of a list: taken
-/// again from [`recycle`] (`VICTORY_BUFFER_POOL=1`) or made by `make`. Its
+/// again from [`recycle`] (`VICTORY_BUFFER_RECYCLE=1`) or made by `make`. Its
 /// bytes may be another recording's: for callers that write all they read.
 fn recycled(
     kind: recycle::Kind,

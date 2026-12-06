@@ -1,5 +1,5 @@
 //! Buffers a list uses for one recording, taken again instead of made anew
-//! (`VICTORY_BUFFER_POOL=1`; off by default).
+//! (`VICTORY_BUFFER_RECYCLE=1`; off by default).
 //!
 //! While a place streams in, a list's own buffers are made by the thousand:
 //! its upload buffers (one per copy, [`super::HostList::upload`]) and the
@@ -22,10 +22,22 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
-/// Whether the recycler is on (`VICTORY_BUFFER_POOL=1`).
+/// Whether the recycler is on: `VICTORY_BUFFER_RECYCLE=1` (`=0` off); unset,
+/// `VICTORY_BUFFER_POOL=1` as before. That switch is also the block pool's
+/// (`crate::pool`, on by default with 24 GiB of RAM or more), so on a smaller
+/// host it could not turn the recycler on without turning on the pool that
+/// issue #1520 keeps off there.
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BUFFER_POOL").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| decide(std::env::var_os("VICTORY_BUFFER_RECYCLE").as_deref(), std::env::var_os("VICTORY_BUFFER_POOL").as_deref()))
+}
+
+/// [`on`] from the two switches' values.
+fn decide(recycle: Option<&std::ffi::OsStr>, pool: Option<&std::ffi::OsStr>) -> bool {
+    match recycle {
+        Some(v) => v == "1",
+        None => pool.is_some_and(|v| v == "1"),
+    }
 }
 
 /// Milliseconds a buffer stays unheld before it is handed out again.
@@ -134,13 +146,25 @@ fn say(kind: Kind) {
         let_go = c[3].load(Relaxed),
         kept = pool.kept.len(),
         kept_mb = pool.bytes >> 20,
-        "a list's buffers taken again instead of made (VICTORY_BUFFER_POOL=1)"
+        "a list's buffers taken again instead of made (VICTORY_BUFFER_RECYCLE=1)"
     );
 }
 
 #[cfg(test)]
 mod tests {
-    use super::class;
+    use super::{class, decide};
+    use std::ffi::OsStr;
+
+    #[test]
+    fn the_recycler_has_its_own_switch_and_the_pool_switch_still_turns_it_on() {
+        let v = |s: &'static str| Some(OsStr::new(s));
+        assert!(!decide(None, None));
+        assert!(decide(None, v("1")));
+        assert!(!decide(None, v("0")));
+        assert!(decide(v("1"), None));
+        assert!(decide(v("1"), v("0")));
+        assert!(!decide(v("0"), v("1")));
+    }
 
     #[test]
     fn sizes_go_to_powers_of_two_from_64_kib() {
