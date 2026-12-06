@@ -124,6 +124,10 @@ minutes a run, the two sides run in turn in the same session); all are still in 
 | **Cold memory** (`VICTORY_COLD=1`): blocks left untouched skip the write check | Created here | Slower: page protections split the title's allocations and slow every address-space call; 14.4 against about 16.7 fps. |
 | **The shader memory directory's faster lookup** (`VICTORY_DIRECTORY_FAST=1`) | lobomfz/VIctory-xmem `36df10805`, `da45c04c8` | 16.48 against 16.75 fps over six runs a side, 1 % low worse. |
 | **A late fence met by a signal already queued** (`VICTORY_LATE_FENCE=1`) | lobomfz/VIctory-xmem `9d72949c5` | Never fired in a downtown run. |
+| **Copy-back pieces captured in one trip** (`VICTORY_LAND_CAPTURE=1`) | Belobug's fork | The relay's fetch waits fell from 5.0 ms to none, but the card got 1.6 ms a frame busier: 59 against 56 ms a frame. |
+| **New buffers not waited for to be resident** (`VICTORY_WAIT_RESIDENT=textures`; textures still are) | In the tree | The paging moved into the making of the buffers, inside the driver: residency waits of the translators 6.7 to 0.4 % of their time, waits in the driver 1.9 to 11 %; 16.7 fps, no gain. |
+| **Residency asked for, not waited for** (`VICTORY_RESIDENT_LATER=1`) | In the tree | Leaves out the buffers the CPU maps where they are made, most of the waits: no change. |
+| **The title's threads placed by Windows** (`VICTORY_TITLE_AFFINITY=free`) | In the tree | 17.9 against 18.5 fps. |
 
 ---
 
