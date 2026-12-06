@@ -409,7 +409,7 @@ impl Trace {
                         from: at.max(until),
                         to: w.t1,
                         thread,
-                        cause: "woken, not running yet".into(),
+                        cause: WOKEN.into(),
                     });
                     (thread, t) = (other, at);
                 }
@@ -482,6 +482,10 @@ impl Trace {
 /// The cause of what a thread did outside every span.
 const OUTSIDE: &str = "outside our spans";
 
+/// The cause of the time between a thread's waking and its running: said
+/// with the thread, as [`OUTSIDE`] is (which threads wait for a core).
+const WOKEN: &str = "woken, not running yet";
+
 fn ms(ticks: u64) -> f64 {
     ticks as f64 * 1e3 / frequency() as f64
 }
@@ -490,7 +494,7 @@ fn ms(ticks: u64) -> f64 {
 fn by_cause(parts: &[Part], label: &dyn Fn(u32) -> String) -> Vec<(String, u64)> {
     let mut sums: BTreeMap<String, u64> = BTreeMap::new();
     for p in parts {
-        let cause = if p.cause == OUTSIDE { format!("{} on {}", p.cause, label(p.thread)) } else { p.cause.clone() };
+        let cause = if p.cause == OUTSIDE || p.cause == WOKEN { format!("{} on {}", p.cause, label(p.thread)) } else { p.cause.clone() };
         *sums.entry(cause).or_default() += p.to - p.from;
     }
     let mut sums: Vec<(String, u64)> = sums.into_iter().collect();
@@ -559,7 +563,7 @@ pub(super) fn summary(trace: &Trace, names: &mut Names, stacks: &[[usize; DEPTH]
             idle_all += a - reach;
             if r.t1 > reach {
                 for p in trace.chain(r.thread, r.t1.min(a), reach) {
-                    let cause = if p.cause == OUTSIDE { format!("{} on {}", p.cause, label(p.thread)) } else { p.cause };
+                    let cause = if p.cause == OUTSIDE || p.cause == WOKEN { format!("{} on {}", p.cause, label(p.thread)) } else { p.cause };
                     *idle.entry(cause).or_default() += p.to - p.from;
                 }
             }

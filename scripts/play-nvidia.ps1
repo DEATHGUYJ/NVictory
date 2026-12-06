@@ -193,6 +193,11 @@ $settings = @{
     # landings, texture copies back, texture lookups) go on meanwhile. RTX 3080 + Ryzen 5 5600T, Series X, downtown
     # benchmark, three interleaved pairs: 16.13 against 15.40 fps (+4.7 %), 1 % low 6.60 against 6.13 (2026-12-06).
     VICTORY_RANGE_LOCK = '1'
+    # The streaming workers (DirectStorage) at the lowest priority, below the frame's threads: they take only the
+    # processors nobody of the frame wants. Series X, downtown benchmark, three interleaved pairs: 18.10 against 16.27 fps
+    # (+11.2 %), 1 % low 8.40 against 6.90; textures served sooner (2.0-3.8 frames late against 4.3-6.3), streaming
+    # 149-170 MB/s against 171-186. Above normal (1) was 13.50 against 16.70 (2026-12-07).
+    VICTORY_DSTORAGE_PRIORITY = '-2'
     # Textures: pool with no blocks made ahead, 32 ms a pass, no catch-up; auto selects on-demand levels for <=8 GiB budgets
     VICTORY_TEXTURE_POOL = '1'; VICTORY_RIPE_BLOCKS = '0'; VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_TEXTURE_CATCHUP = '0'
     VICTORY_TEXTURE_STAGE_MS = '32'; VICTORY_LEVELS_ON_DEMAND = 'auto'
