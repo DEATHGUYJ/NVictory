@@ -6131,6 +6131,18 @@ impl HostHeap {
         {
             return Some((view, false));
         }
+        // The window of title memory a buffer view's slot is made from, found
+        // or made before the slot's lock: making one creates host buffers, and
+        // under the lock every other thread mirroring the slot waited for it
+        // (`make_twinned` > `buffer_srv` > `crate::shadow::loose` >
+        // `made_window`: 71 % of the time held, profile rl).
+        if window_first()
+            && let Some([_, i, generation]) = super::record_at(handle).filter(|r| r[0] == VIEW_TAG)
+            && self.made.get(index) != Some(u64::from(generation) << 32 | u64::from(i))
+            && let Some((address, len)) = super::with_view_at(i, generation, window_ask).flatten()
+        {
+            let _ = crate::shadow::find(address, len);
+        }
         let held = self.made.lock(index);
         // A competing mirror may have published a newer record while we waited.
         // SAFETY: the handle is a descriptor slot in title memory.
@@ -6538,6 +6550,33 @@ fn element_size(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> u64 {
         4
     } else {
         crate::resource::element(desc.Format.0 as u32).map_or(0, |(bytes, _)| bytes)
+    }
+}
+
+/// Whether a buffer view's window is found before its slot's lock is taken
+/// ([`HostHeap::mirror_inner`]; `VICTORY_WINDOW_FIRST=0`: under it, as
+/// before).
+fn window_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_FIRST").is_none_or(|v| v != "0"))
+}
+
+/// The title memory [`make_twinned`] asks `crate::shadow::find` for when it
+/// makes a slot of `view`: a constant view's range, and the whole of a title
+/// buffer a buffer view is of (a placed one's as its description says);
+/// `None` for views of textures and samplers.
+fn window_ask(view: &View) -> Option<(u64, u64)> {
+    match view {
+        &View::Constant(address, size) => Some((address, u64::from(size))),
+        View::Shader(r, Some(_)) | View::Unordered(r, _, Some(_)) => {
+            crate::resource::buffer_bytes(*r as crate::object::This).map(|(data, len)| (data as u64, len))
+        }
+        View::Placed(_, resource, desc) if resource[0] == 1 => {
+            let len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            (len != 0).then_some((address, len))
+        }
+        _ => None,
     }
 }
 
