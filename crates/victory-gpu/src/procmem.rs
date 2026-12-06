@@ -93,6 +93,9 @@ pub(crate) struct Census {
     /// The allocations with the most committed private bytes in the title's
     /// window ([`BANDS`]): base, bytes, largest first.
     pub(crate) window_allocations: Vec<(usize, u64)>,
+    /// The allocations with the most committed private bytes that are not
+    /// the title's own (wherever they lie): base, bytes, largest first.
+    pub(crate) ours_allocations: Vec<(usize, u64)>,
 }
 
 /// Bands of console addresses: below 4 GiB, the title's window of
@@ -108,6 +111,7 @@ fn band(at: usize) -> usize {
 pub(crate) fn tally(regions: impl IntoIterator<Item = Region>, in_title: impl Fn(usize) -> bool) -> Census {
     let mut c = Census::default();
     let mut by_allocation: std::collections::HashMap<usize, u64> = std::collections::HashMap::new();
+    let mut ours: std::collections::HashMap<usize, u64> = std::collections::HashMap::new();
     for r in regions {
         c.regions += 1;
         let title = r.kind != Kind::Image && in_title(r.base);
@@ -124,6 +128,9 @@ pub(crate) fn tally(regions: impl IntoIterator<Item = Region>, in_title: impl Fn
             (Kind::Mapped, false) => c.mapped[1] += r.size,
             (Kind::Image, _) => c.image += r.size,
         }
+        if !title && r.kind == Kind::Private {
+            *ours.entry(r.allocation).or_default() += r.size;
+        }
         if !title && r.kind != Kind::Image {
             let at = c.biggest.partition_point(|&(_, b, _)| b >= r.size);
             if at < BIGGEST {
@@ -136,6 +143,10 @@ pub(crate) fn tally(regions: impl IntoIterator<Item = Region>, in_title: impl Fn
     top.sort_unstable_by_key(|&(_, b)| std::cmp::Reverse(b));
     top.truncate(12);
     c.window_allocations = top;
+    let mut top: Vec<(usize, u64)> = ours.into_iter().collect();
+    top.sort_unstable_by_key(|&(_, b)| std::cmp::Reverse(b));
+    top.truncate(12);
+    c.ours_allocations = top;
     c
 }
 
@@ -427,6 +438,12 @@ fn log() {
         .iter()
         .map(|&(at, b, k)| format!("{at:#x} {} MB {}", mb(b), if k == Kind::Private { "private" } else { "mapped" }))
         .collect();
+    let ours = census
+        .ours_allocations
+        .iter()
+        .map(|&(at, b)| format!("{at:#x} {} MB{}", mb(b), crate::zerofill::owner_of(at, b as usize)))
+        .collect::<Vec<_>>()
+        .join(", ");
     let remaps = remaps_since();
     let remaps = format!(
         "{remaps}; alias copies since the start {} through a buffer, {} straight across; castable textures made {}, table reads through them {}; queue waits let go behind a signal in the line (VICTORY_LATE_FENCE) {}; indirect batches opened {}; root arguments set {} of them already held {}; frames {}; buffers made where the frame waits since the start: scratch chunks {} ({} MB), one-shot scratch {} ({} MB), placed constants {}; scratch misses by kind [first, 4 MiB, other] x [wb, wc, shared] {:?}, chunks freed {}, spare {} MB in {}",
@@ -465,7 +482,7 @@ fn log() {
          containers {} ({} MB), translated shaders {} ({} MB host code), host copies of title memory {} ({} MB: {kinds}), XMem \
          heap blocks {} ({} MB); the pipeline library file {} MB, last save {} MB, {} MB let go from memory | in the \
          PC's memory shared with the card: staging of textures {} MB, upload buffers held by lists {} ({} MB) | named \
-         {} MB, unnamed {} MB of the private bytes; largest at host addresses: {}{heaps} | console addresses by band, private/mapped MB:          below 4 GiB {}/{}, the title's window to 256 GiB {}/{} (most in one allocation: {}), above it {}/{}",
+         {} MB, unnamed {} MB of the private bytes; largest at host addresses: {}{heaps}; the most private of ours by allocation: {ours} | console addresses by band, private/mapped MB:          below 4 GiB {}/{}, the title's window to 256 GiB {}/{} (most in one allocation: {}), above it {}/{}",
         mb(private),
         mb(working),
         mb(seen),
@@ -544,6 +561,10 @@ mod tests {
         assert_eq!(sizes[0], 29);
         let inside = tally([region(0x10, 1 << 30, Kind::Private)], |_| true);
         assert!(inside.biggest.is_empty(), "the title's own are not asked about");
+        assert!(inside.ours_allocations.is_empty());
+        // Ours are summed by allocation (`region` gives each its own base).
+        assert_eq!(c.ours_allocations.len(), 10);
+        assert_eq!(c.ours_allocations[0].1, 29);
     }
 
     #[test]
