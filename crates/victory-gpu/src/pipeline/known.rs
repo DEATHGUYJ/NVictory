@@ -534,7 +534,18 @@ pub fn keep_library() {
 /// lets each go again: the driver's cache on disk keeps them. `each` is told
 /// the number before, and what came of it after: milliseconds and whether
 /// there is one.
-pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
+pub fn make(dir: &Path, which: &[usize], each: impl FnMut(usize, Option<(f64, bool)>)) {
+    make_as(dir, which, false, each);
+}
+
+/// [`make`], each with its pixel shader as translated for draws under the
+/// console's sample mask (the twin `host_pipeline_masked` makes in play): for the
+/// twins earlier runs drew with ("<key>+mask" on the early list).
+pub fn make_masked(dir: &Path, which: &[usize], each: impl FnMut(usize, Option<(f64, bool)>)) {
+    make_as(dir, which, true, each);
+}
+
+fn make_as(dir: &Path, which: &[usize], masked: bool, mut each: impl FnMut(usize, Option<(f64, bool)>)) {
     let mut places = HashMap::new();
     walk_shaders(dir, |stage, hash, at, len| {
         places.insert(hash, (stage, at, len));
@@ -559,7 +570,13 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
         each(*n, None);
         let began = std::time::Instant::now();
         let made = parse(entry, &mut read)
-            .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
+            .and_then(|(mut shaders, g)| {
+                if masked {
+                    let ps = shaders.iter().position(|s| s.stage == "pixel")?;
+                    shaders[ps] = shaders[ps].masked();
+                }
+                HostPipeline::new(&shaders, g.as_deref())
+            })
             .is_some();
         each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
     }

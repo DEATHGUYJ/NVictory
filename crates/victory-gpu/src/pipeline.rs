@@ -628,7 +628,12 @@ pub(crate) fn host_pipeline_masked<'a>(this: This) -> Option<&'a host::HostPipel
             let mut shaders = p.shaders.clone();
             shaders[ps] = shaders[ps].masked();
             let graphics = p.host.graphics.as_deref().map(|g| Box::new(g.clone()));
-            Some(Arc::new(make::Pending::new(shaders, graphics)))
+            // Written down as "<the title pipeline's key>+mask" with the pipelines
+            // runs drew with, so the next runs and `victory preload` make it ahead from
+            // the book, which knows only the title's own pipelines; and one made ahead
+            // (`make::adopt`) is the one used here.
+            library::note_used(&format!("{}+mask", p.host.key()));
+            Some(make::adopt(make::Pending::new(shaders, graphics)))
         })
         .as_ref()?;
     make::made_or_start(masked)

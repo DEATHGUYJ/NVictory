@@ -112,9 +112,10 @@ const SPAWN_WAIT: Duration = Duration::from_secs(30);
 /// The script thread election (frames), as ViceHook's.
 const ELECT_FRAMES: i64 = 60;
 const LOST_FRAMES: i64 = 90;
-/// How high the player is held over a route's start while its ground streams
-/// in.
-const HOLD_Z: f32 = 300.0;
+/// How high the player is held over the drive's start while its ground
+/// streams in: downtown's flight height (upstream's 300 m never loaded the
+/// ground's collision on an RTX 3080 PC).
+const DRIVE_HOLD_Z: f32 = 45.0;
 /// The time constant of the flight's ground-follow smoothing, in seconds.
 const GROUND_SMOOTH: f32 = 0.33;
 /// From the player's first appearance to the route's start.
@@ -977,7 +978,7 @@ impl Driver {
             }
             Phase::DriveGround(since) => {
                 let (x, y) = bench::DRIVE_WAYPOINTS[0];
-                let v = vector(x, y, HOLD_Z - 200.0);
+                let v = vector(x, y, DRIVE_HOLD_Z);
                 call(REQUEST_COLLISION_AT_COORD, &[v[0], v[1]])?;
                 match ground_z(x, y)? {
                     Some(z) => {
@@ -1067,10 +1068,13 @@ impl Driver {
             Route::Drive => {
                 let (x, y) = bench::DRIVE_WAYPOINTS[0];
                 // Held over the start while the area streams in (from 800 m
-                // up its collision never loaded); the collision is asked for
-                // each frame until the ground is found.
+                // up its collision never loaded, from 300 m neither on an RTX
+                // 3080 PC: the player stayed in the house, 180 s waited); the
+                // collision is asked for each frame until the ground is found.
+                // Low, as downtown's: frozen, inside a hill does no harm, and
+                // the ground is looked for from 1,000 m down.
                 freeze(me, true)?;
-                teleport(me, x, y, HOLD_Z)?;
+                teleport(me, x, y, DRIVE_HOLD_Z)?;
                 tracing::info!(
                     "bench route: drive: waiting for the ground at ({x:.0}, {y:.0}) to load"
                 );

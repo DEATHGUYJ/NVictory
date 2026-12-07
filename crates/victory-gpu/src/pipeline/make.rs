@@ -873,10 +873,30 @@ fn prefetch() {
                 }
                 early_start(&p);
             }
+            // The sample-mask twins earlier runs drew with ("<key>+mask"): the
+            // book knows the title's pipeline, its twin is that with the pixel
+            // shader masked (`super::Shader::masked`, as `host_pipeline_masked`
+            // makes it). Without this each was translated and made where a frame
+            // first wanted it: 49 translations, 4.5 s, in a downtown run.
+            let masked: std::collections::HashSet<String> =
+                wanted.iter().filter_map(|k| k.strip_suffix("+mask").map(str::to_owned)).collect();
+            let twins = if masked.is_empty() { Vec::new() } else { super::known::recipes(&dir, &masked) };
+            let mut started_masked = 0;
+            for (mut shaders, graphics) in twins {
+                let Some(ps) = shaders.iter().position(|s| s.stage == "pixel") else { continue };
+                shaders[ps] = shaders[ps].masked();
+                let p = adopt(Pending::new(shaders, graphics));
+                if p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED && p.made.get().is_none() {
+                    started_masked += 1;
+                }
+                early_start(&p);
+            }
             tracing::info!(
                 wanted = wanted.len(),
                 described,
                 started,
+                masked = masked.len(),
+                started_masked,
                 ms = began.elapsed().as_millis() as u64,
                 "the early list's pipelines started from the book (VICTORY_PIPELINE_PREFETCH=0: not)"
             );

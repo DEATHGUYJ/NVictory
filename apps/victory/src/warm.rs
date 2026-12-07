@@ -443,6 +443,11 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
         })
         .collect();
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
+    // The sample-mask twins earlier runs drew with: listed as "<key>+mask", made from
+    // the title pipeline with `key` with its pixel shader masked (`known::make_masked`).
+    let masked: Vec<usize> = (0..keys.len())
+        .filter(|&n| !bad.contains(keys[n].as_str()) && early.contains(format!("{}+mask", keys[n]).as_str()))
+        .collect();
     let threads = library_workers(jobs, all.len());
     println!("into the pipeline library: {} pipelines (loading and slow ones), {threads} threads", all.len());
     let began = Instant::now();
@@ -463,6 +468,25 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
             });
         }
     });
+    if !masked.is_empty() {
+        let threads = library_workers(jobs, masked.len());
+        println!("into the pipeline library: {} sample-mask twins, {threads} threads", masked.len());
+        let twins = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for t in 0..threads {
+                let these: Vec<usize> = masked.iter().copied().skip(t).step_by(threads).collect();
+                let (twins, dir) = (&twins, &dir);
+                s.spawn(move || {
+                    known::make_masked(dir, &these, |_, came| {
+                        if let Some((_, true)) = came {
+                            twins.fetch_add(1, Ordering::Relaxed);
+                        }
+                    });
+                });
+            }
+        });
+        println!("{} of {} sample-mask twins in the pipeline library", twins.load(Ordering::Relaxed), masked.len());
+    }
     known::keep_library();
     println!(
         "{} of {} in the pipeline library in {:.0} s",
