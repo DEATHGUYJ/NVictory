@@ -129,6 +129,14 @@ pub(crate) fn owner_of(at: usize, len: usize) -> String {
     if n > 0 {
         return format!(" ({n} host copies, {} MB)", bytes >> 20);
     }
+    // The layer's allocator's own arenas (mimalloc, the global allocator).
+    unsafe extern "C" {
+        fn mi_is_in_heap_region(p: *const std::ffi::c_void) -> bool;
+    }
+    // SAFETY: a query of mimalloc's own bookkeeping; the address is not read.
+    if unsafe { mi_is_in_heap_region(at as *const _) } {
+        return " (mimalloc)".to_owned();
+    }
     // Else what the system says of its pages: the protection of its first region, and of 256
     // pages spread over it how many are in memory, locked (the card's driver locks what it shares
     // with the card), shared.

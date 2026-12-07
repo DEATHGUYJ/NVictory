@@ -18,6 +18,13 @@
   queries), on the thread the frame waits for. Released on a reaper thread now (`host::reap`), and the
   look runs on `victory-sweep-aside`; both have switches (`VICTORY_SWEEP_REAPER`, `VICTORY_SWEEP_ASIDE`).
 
+- **Pipelines warmed for an old translator.** `play-nvidia.ps1` starts the game with `victory run`, which skipped
+  `victory play`'s check of the cache's translator mark; after the translator changed on 2026-12-04 the
+  pipelines warmed on 2026-12-02 (their names hash the translated code) matched nothing, and every pipeline
+  not on the early list compiled at its first draw: stutters in every new place. `run` now does the check
+  with `VICTORY_AUTO_PRELOAD=1` and warms every known pipeline (`--all`). The sample-mask variants, which
+  the book never knew, are now listed and built ahead too.
+
 ## 2026-12-06, local time
 
 - **The CI gates failed on `combined`.** `cargo clippy --workspace --all-targets -- -D warnings`

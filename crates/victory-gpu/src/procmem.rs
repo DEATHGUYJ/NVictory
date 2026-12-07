@@ -448,6 +448,15 @@ fn log() {
         .map(|&(at, b)| format!("{at:#x} {} MB{}", mb(b), crate::zerofill::owner_of(at, b as usize)))
         .collect::<Vec<_>>()
         .join(", ");
+    // The title's write-combined heap committed as it is used (`crate::wcdemand`).
+    let wc = match crate::wcdemand::figures() {
+        Some(([now, most, faults, refused, ..], [commits, commit_ms, decommits, decommit_ms])) => format!(
+            "; the title's write-combined heap committed as it is used: {} MB for live allocations (at most {}),              {faults} pages committed for an access outside one, {refused} commits refused, {commits:.1} commits              ({commit_ms:.3} ms) and {decommits:.1} decommits ({decommit_ms:.3} ms) a frame",
+            now >> 20,
+            most >> 20
+        ),
+        None => String::new(),
+    };
     let remaps = remaps_since();
     let remaps = format!(
         "{remaps}; alias copies since the start {} through a buffer, {} straight across; castable textures made {}, table reads through them {}; queue waits let go behind a signal in the line (VICTORY_LATE_FENCE) {}; indirect batches opened {}; root arguments set {} of them already held {}; frames {}; buffers made where the frame waits since the start: scratch chunks {} ({} MB), one-shot scratch {} ({} MB), placed constants {}; scratch misses by kind [first, 4 MiB, other] x [wb, wc, shared] {:?}, chunks freed {}, spare {} MB in {}",
@@ -482,7 +491,7 @@ fn log() {
         "process memory: {} MB private by the system ({} MB in memory), {} MB committed found by address in {} regions \
          ({} ms): at console addresses (the title's own) {} MB private and {} MB mapped ({} sections made, {} MB \
          reserved), at host addresses {} MB private (the layer's heap, stacks, the driver) and {} MB mapped (without the \
-         pipeline library's file, {} MB), images {} MB; the PC has {} MB free; {remaps} | held by us, in the process: shader \
+         pipeline library's file, {} MB), images {} MB; the PC has {} MB free{wc}; {remaps} | held by us, in the process: shader \
          containers {} ({} MB), translated shaders {} ({} MB host code), host copies of title memory {} ({} MB: {kinds}), XMem \
          heap blocks {} ({} MB); the pipeline library file {} MB, last save {} MB, {} MB let go from memory | in the \
          PC's memory shared with the card: staging of textures {} MB, upload buffers held by lists {} ({} MB) | named \

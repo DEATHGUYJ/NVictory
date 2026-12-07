@@ -926,9 +926,20 @@ pub extern "system" fn XMemVirtualAlloc(
         }
         return base;
     }
+    let asked_kind = kind;
     let mut kind = kind & !(PAGES_2M | PAGES_64K_BIT);
     if placeholder {
         kind |= MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
+    }
+    // The write-combined heap is committed as the title allocates from it
+    // (`victory_gpu::wcdemand`, from larp), where its allocator's entries are hooked:
+    // the process holds what the title allocated, not the console's worst case.
+    #[cfg(windows)]
+    let on_demand = base.is_null() && victory_gpu::wcdemand::on_demand(asked_kind, flags, asked);
+    #[cfg(not(windows))]
+    let on_demand = false;
+    if on_demand {
+        kind &= !MEM_COMMIT;
     }
     // VirtualAlloc2 requires PAGE_NOACCESS for both translated and explicit placeholders.
     if kind & MEM_RESERVE_PLACEHOLDER != 0 {
@@ -1086,6 +1097,10 @@ pub extern "system" fn XMemVirtualAlloc(
             at = format_args!("{at:p}"),
             "XMemVirtualAlloc"
         );
+    }
+    #[cfg(windows)]
+    if on_demand && !at.is_null() {
+        victory_gpu::wcdemand::reserved(at as usize, size, protect);
     }
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);

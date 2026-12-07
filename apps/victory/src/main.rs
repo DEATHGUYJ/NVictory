@@ -18,6 +18,8 @@ mod shader;
 mod translate;
 #[cfg(windows)]
 mod warm;
+#[cfg(windows)]
+mod wc_heap;
 
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};

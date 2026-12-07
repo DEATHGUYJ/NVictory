@@ -719,6 +719,10 @@ pub fn run(
             // SAFETY: as above.
             unsafe { victory_loader::range_allocator::apply(image.base(), size) };
         }
+        // The title's write-combined heap committed as the title allocates from
+        // it (`crate::wc_heap`, from larp; VICTORY_WC_ON_DEMAND=0: whole).
+        #[cfg(windows)]
+        crate::wc_heap::install(image.base());
         // The title's statements that a range of its graphics heap is
         // written (VICTORY_HEAP_FEED=1 or VICTORY_HEAP_CHECK=1): 17 of its
         // functions detoured (`crate::heap_events`, from larp), heard by

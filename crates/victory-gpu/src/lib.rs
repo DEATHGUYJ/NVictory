@@ -253,6 +253,8 @@ mod watch;
 #[cfg(windows)]
 mod texback;
 #[cfg(windows)]
+#[cfg(windows)]
+pub mod wcdemand;
 pub mod zerofill;
 #[cfg(windows)]
 mod profiler;
