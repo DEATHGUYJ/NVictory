@@ -50,7 +50,7 @@ static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod memprobe;
 #[cfg(all(windows, feature = "diagnostics"))]
-mod faultbook;
+pub mod faultbook;
 #[cfg(windows)]
 mod cores;
 pub mod descriptor;

@@ -2365,6 +2365,16 @@ enum Call {
 
 /// Runs `f`, a system call, and counts it while the streaming log is on.
 fn counted<T>(call: Call, f: impl FnOnce() -> T) -> T {
+    #[cfg(feature = "diagnostics")]
+    let _slow = victory_gpu::faultbook::SlowSpan::begin(
+        match call {
+            Call::Unmap => victory_gpu::faultbook::Slow::Unmap,
+            Call::Split => victory_gpu::faultbook::Slow::Split,
+            Call::Map => victory_gpu::faultbook::Slow::Map,
+            Call::Commit => victory_gpu::faultbook::Slow::Commit,
+        },
+        0,
+    );
     if !super::dstorage::stream_log::on() {
         return f();
     }

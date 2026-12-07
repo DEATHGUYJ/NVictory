@@ -876,6 +876,8 @@ fn kernel_written_raw(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         let mut granularity = 0;
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        let _slow = crate::faultbook::SlowSpan::begin(crate::faultbook::Slow::WriteWatch, (last - first) * PAGE);
         // SAFETY: the answer buffer holds `count` entries.
         let failed = unsafe {
             GetWriteWatch(
@@ -3713,6 +3715,8 @@ fn protect_here(g: &mut Guards, from: usize, to: usize, soft: &[(usize, usize)])
         let mut old = 0;
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        let _slow = crate::faultbook::SlowSpan::begin(crate::faultbook::Slow::Guard, (to - from) * BLOCK);
         // SAFETY: title view memory; only its protection changes.
         let mut done = unsafe {
             VirtualProtect(

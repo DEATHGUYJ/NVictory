@@ -41,6 +41,55 @@ pub(crate) enum What {
     /// (`VICTORY_FAULT_UNLOCKED`); b: other views of its page told as
     /// written; c: nanoseconds in it.
     Unlocked = 11,
+    /// A call of ours on the address space that took long (at: when it
+    /// began): a, what call ([`Slow`]); b: nanoseconds; c: bytes it was on.
+    Slow = 12,
+}
+
+/// The calls of ours on the address space a fault may wait behind, for
+/// [`What::Slow`].
+#[derive(Clone, Copy)]
+#[repr(usize)]
+pub enum Slow {
+    /// `GetWriteWatch` (with its reset).
+    WriteWatch = 1,
+    /// `VirtualProtect` making blocks read-only.
+    Guard = 2,
+    /// A view of physical pages mapped.
+    Map = 3,
+    /// A view unmapped.
+    Unmap = 4,
+    /// Placeholders split or joined.
+    Split = 5,
+    /// Memory committed.
+    Commit = 6,
+}
+
+/// A call of ours on the address space, timed: what took 200 microseconds or
+/// more goes in the book while it is kept ([`What::Slow`]).
+pub struct SlowSpan {
+    at: i64,
+    what: Slow,
+    bytes: usize,
+}
+
+impl SlowSpan {
+    pub fn begin(what: Slow, bytes: usize) -> Option<SlowSpan> {
+        on().then(|| SlowSpan { at: ticks(), what, bytes })
+    }
+}
+
+impl Drop for SlowSpan {
+    fn drop(&mut self) {
+        // The counter runs at 10 MHz: 2,000 ticks are 200 microseconds.
+        let took = ticks() - self.at;
+        if took >= 2_000 && on() {
+            // SAFETY: a question about this thread.
+            let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+            let record = Record { at: self.at, a: self.what as u64, b: took as u64 * 100, c: self.bytes as u64, thread, what: What::Slow as u32 };
+            BOOK.lock().unwrap_or_else(|e| e.into_inner()).push(record);
+        }
+    }
 }
 
 #[repr(C)]
@@ -65,7 +114,7 @@ fn ticks() -> i64 {
 }
 
 /// Whether records are kept now.
-pub(crate) fn on() -> bool {
+pub fn on() -> bool {
     ON.load(Relaxed)
 }
 
