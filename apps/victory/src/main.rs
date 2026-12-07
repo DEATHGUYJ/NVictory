@@ -816,6 +816,22 @@ fn main() -> Result<()> {
             // The mods folder is every path's, not only play's: a script that runs the
             // title directly loads the same DLLs.
             play::load_mods();
+            // `VICTORY_AUTO_PRELOAD=1` (scripts\play-nvidia.ps1): what `play` does at a start. A
+            // cache made by another translator is cleared and every pipeline the title ever
+            // created is built again before the game starts, so the driver's cache has them. The
+            // launcher starts the game with `run`, which did neither: after the translator changed
+            // on 2026-12-04 the 76,549 pipelines warmed on 2026-12-02 matched nothing any more, and
+            // every pipeline not on the early list was compiled where a frame first wanted it.
+            #[cfg(windows)]
+            if execute && std::env::var_os("VICTORY_AUTO_PRELOAD").is_some_and(|v| v == "1") {
+                let named_cache = std::env::var_os("VICTORY_CACHE_DIR").is_some();
+                play::clear_stale_shaders(named_cache);
+                if play::pipelines_needed() {
+                    println!("The shader cache has no pipelines made for this version: preloading shaders before the game starts.");
+                    println!("This can take a while.");
+                    play::preload(&exe, None);
+                }
+            }
             run::run(&exe, unimplemented, strict, execute, console)
         }
         #[cfg(all(windows, feature = "diagnostics"))]

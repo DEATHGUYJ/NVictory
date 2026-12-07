@@ -9,6 +9,8 @@
 #   .\scripts\play-nvidia.ps1 -Exe ... -FrameGen -ForceMfg   3x DLSS frame generation on an RTX 40 through MFG Unlocker (a mod)
 #   .\scripts\play-nvidia.ps1 -Exe ... -FgType fsr4 -FrameGen   AMD FSR 4 upscaling (quality) and FSR 4 frame generation (experimental)
 #   .\scripts\play-nvidia.ps1 -Exe ... -WarmUsed            warm pipelines seen in earlier runs, then exit
+#   .\scripts\play-nvidia.ps1 -Exe ... -WarmAll             build every pipeline the game ever created ahead (all shaders,
+#                                                             then all pipelines), then exit
 #   .\scripts\play-nvidia.ps1 -Exe ... -More @{VICTORY_AMBIENT_SPECULAR='0'}   add or override switches
 #   .\scripts\play-nvidia.ps1 -Exe ... -Preload             every shader and pipeline made first, with a progress
 #                                                             window over the title's splash screen (-Splash <file or
@@ -67,6 +69,8 @@ param(
     [string]$Splash = '',
     [switch]$NoPreloadWindow,
     [switch]$WarmUsed,
+    # Every shader and every pipeline the title ever created built ahead (`victory preload`), then exit.
+    [switch]$WarmAll,
     # What the F1 menu saved (victory-settings.txt) is left out: this call's options stand. For runs
     # that are compared with each other: a saved DLSS mode went over "-Dlss off" otherwise.
     [switch]$NoMenu,
@@ -222,6 +226,9 @@ $settings = @{
     VICTORY_LEAVE_OUT = '02384a60fda6f2d0,731a39171b568298'
     # Pipelines the title makes are written down, so `victory warm` can make them ahead
     VICTORY_PIPELINE_BOOK = '1'
+    # A start finds a cache made by another translator or driver, clears it and builds every pipeline in the
+    # book ahead before the game starts, as `victory play` does (`victory run` did not: 2026-12-07)
+    VICTORY_AUTO_PRELOAD = '1'
     # Fewer makers on 16 GiB hosts reduce shader-build peak memory; `-More` can override.
     # Pipelines the library cannot hold are made again every start. The wait stays at 500 ms: at 50 ms a pass
     # a face needs is dropped.
@@ -469,6 +476,11 @@ Push-Location $repo   # victory.toml is read from here
 try {
     if ($clearShaders) {
         & $victory clear-shaders 2>&1 | ForEach-Object { $line = "$_"; $writer.WriteLine("# clear-shaders: $line"); $line }
+    }
+    if ($WarmAll) {
+        # (With this start's switches, which the translations depend on; its lines go to the log too.)
+        & $victory preload ([IO.Path]::GetDirectoryName($Exe)) 2>&1 | ForEach-Object { $line = "$_"; $writer.WriteLine("# preload: $line"); $line }
+        exit $LASTEXITCODE
     }
     if ($WarmUsed) {
         $warmArgs = @('warm', '--used')

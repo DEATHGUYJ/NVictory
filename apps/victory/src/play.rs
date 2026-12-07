@@ -1341,6 +1341,12 @@ pub(crate) fn preload_needed(ready: &Ready) -> Option<PathBuf> {
     empty.then(|| ready.preload_mark.clone()).flatten()
 }
 
+/// Whether the cache's pipeline book is there with no host pipelines made from
+/// it ([`needs_pipelines`]), for a start through `run` (`VICTORY_AUTO_PRELOAD`).
+pub(crate) fn pipelines_needed() -> bool {
+    victory_core::Config::load().is_ok_and(|cfg| needs_pipelines(&cfg.cache_dir.join("pipelines")))
+}
+
 /// The title's pipeline book is there (what a preload makes from) but no host
 /// pipelines were made from it. Without a book a preload has nothing to make,
 /// and the game records one as it plays.
