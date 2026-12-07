@@ -433,9 +433,15 @@ pub(crate) fn preload(exe: &Path, warmup_mark: Option<&Path>) {
     let folder = exe.parent().map(Path::to_path_buf).unwrap_or_default();
     let began = std::time::Instant::now();
     let done = std::env::current_exe().and_then(|program| {
-        std::process::Command::new(program)
-            .arg("preload")
-            .arg(&folder)
+        let mut command = std::process::Command::new(program);
+        command.arg("preload").arg(&folder);
+        // `VICTORY_PRELOAD_ALL=1` (the launcher's default): every pipeline the title ever created,
+        // not only those earlier runs used, so a place never visited before finds its
+        // pipelines in the driver's cache.
+        if std::env::var_os("VICTORY_PRELOAD_ALL").is_some_and(|v| v == "1") {
+            command.arg("--all");
+        }
+        command
             // Its own lines in this window; the start's log is the title's.
             .env_remove("VICTORY_LOG_FILE")
             .status()

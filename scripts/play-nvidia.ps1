@@ -229,6 +229,8 @@ $settings = @{
     # A start finds a cache made by another translator or driver, clears it and builds every pipeline in the
     # book ahead before the game starts, as `victory play` does (`victory run` did not: 2026-12-07)
     VICTORY_AUTO_PRELOAD = '1'
+    # ... and every pipeline the title ever created, not only those earlier runs used (`preload --all`)
+    VICTORY_PRELOAD_ALL = '1'
     # Fewer makers on 16 GiB hosts reduce shader-build peak memory; `-More` can override.
     # Pipelines the library cannot hold are made again every start. The wait stays at 500 ms: at 50 ms a pass
     # a face needs is dropped.
@@ -479,7 +481,7 @@ try {
     }
     if ($WarmAll) {
         # (With this start's switches, which the translations depend on; its lines go to the log too.)
-        & $victory preload ([IO.Path]::GetDirectoryName($Exe)) 2>&1 | ForEach-Object { $line = "$_"; $writer.WriteLine("# preload: $line"); $line }
+        & $victory preload --all ([IO.Path]::GetDirectoryName($Exe)) 2>&1 | ForEach-Object { $line = "$_"; $writer.WriteLine("# preload: $line"); $line }
         exit $LASTEXITCODE
     }
     if ($WarmUsed) {
