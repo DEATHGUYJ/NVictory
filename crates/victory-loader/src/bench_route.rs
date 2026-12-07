@@ -940,13 +940,13 @@ impl Driver {
                             Ok(spawning) => Phase::FlySpawn(spawning),
                             // (A script thread without the vehicle task type:
                             // the same flight, the player on foot.)
-                            Err(e @ RouteError::Failed(_)) => {
+                            // (A fault in the game's vehicle code too: 2026-12-07 it stopped the route.)
+                            Err(e) => {
                                 tracing::warn!("bench route: downtown: {e}; flying the player on foot");
                                 let flight = start_flight(me)?;
                                 self.started = true;
                                 Phase::Fly(flight)
                             }
-                            Err(e) => return Err(e),
                         }
                     }
                     None if since.elapsed() > FLY_GROUND_WAIT => {
@@ -966,13 +966,13 @@ impl Driver {
                             Ok(spawning) => Phase::FlySpawn(spawning),
                             // (A script thread without the vehicle task type:
                             // the same flight, the player on foot.)
-                            Err(e @ RouteError::Failed(_)) => {
+                            // (A fault in the game's vehicle code too: 2026-12-07 it stopped the route.)
+                            Err(e) => {
                                 tracing::warn!("bench route: downtown: {e}; flying the player on foot");
                                 let flight = start_flight(me)?;
                                 self.started = true;
                                 Phase::Fly(flight)
                             }
-                            Err(e) => return Err(e),
                         }
                     }
                     None => Phase::FlyGround(since),
@@ -988,13 +988,13 @@ impl Driver {
                         self.started = true;
                         Phase::Fly(flight)
                     }
-                    Err(e @ RouteError::Failed(_)) => {
+                    // (A fault in the game's vehicle code too: 2026-12-07 it stopped the route.)
+                            Err(e) => {
                         tracing::warn!("bench route: downtown: {e}; flying the player on foot");
                         let flight = start_flight(me)?;
                         self.started = true;
                         Phase::Fly(flight)
                     }
-                    Err(e) => return Err(e),
                 }
             }
             Phase::Fly(mut flight) => {
