@@ -17,6 +17,11 @@
   `FreeGpuVirtualAddress`) and 6-12 ms in `resource::let_go_idle` (the table walk and its memory
   queries), on the thread the frame waits for. Released on a reaper thread now (`host::reap`), and the
   look runs on `victory-sweep-aside`; both have switches (`VICTORY_SWEEP_REAPER`, `VICTORY_SWEEP_ASIDE`).
+- **The zero-reclaim pass caused long frames.** Every 20 s `leonida-zero-reclaim` walked the title's
+  memory for zeroed pages to give back; the walk holds the process's address-space lock, and
+  `GetWriteWatch`/`VirtualQuery` on the submitting thread waited 12-75 ms behind it. Off by default now
+  (`VICTORY_ZERO_RECLAIM_S=20`: as before). Series X downtown, three pairs: frames over 100 ms 10.4 % to
+  2.9 %, p99 143 to 110 ms, 1 % low 7.0 to 9.2; RAM no higher.
 
 - **Pipelines warmed for an old translator.** `play-nvidia.ps1` starts the game with `victory run`, which skipped
   `victory play`'s check of the cache's translator mark; after the translator changed on 2026-12-04 the

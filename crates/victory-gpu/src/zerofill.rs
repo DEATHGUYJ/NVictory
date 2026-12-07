@@ -200,10 +200,13 @@ pub fn hold() -> Option<std::sync::MutexGuard<'static, ()>> {
     (mode() >= 2).then(|| CLEARING.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
-/// Seconds between passes of [`reclaim`] (`VICTORY_ZERO_RECLAIM_S`, 20; 0:
-/// none).
+/// Seconds between passes of [`reclaim`] (`VICTORY_ZERO_RECLAIM_S`; 0, the
+/// default: none). Off since 2026-12-07: on Series X downtown, 3 pairs, the
+/// pass every 20 s cost 8 % of fps and doubled the frames over 100 ms (its
+/// walks hold the process's address-space lock that GetWriteWatch and
+/// VirtualQuery on the submit thread wait for), with no less RAM to show.
 fn reclaim_every() -> u64 {
-    std::env::var("VICTORY_ZERO_RECLAIM_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(20)
+    std::env::var("VICTORY_ZERO_RECLAIM_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
 }
 
 fn start_reclaim() {
