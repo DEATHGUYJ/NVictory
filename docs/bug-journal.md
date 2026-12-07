@@ -12,6 +12,11 @@
   trims now let go only spares no one took since the last trim (`Spare::trim_idle_to`), and leave the card
   buffers, which are not the PC's memory, to the card's pressure (`VICTORY_TRIM_IDLE_ONLY=0`: as before).
   Downtown +5.3 %, 1 % low +10.4 % (three pairs).
+- **The sweep still held the submitting thread under pressure.** After the idle-only trims, the
+  once-a-second sweep spent 17-18 ms a second destroying what the trims let go (`DestroyAllocation2`,
+  `FreeGpuVirtualAddress`) and 6-12 ms in `resource::let_go_idle` (the table walk and its memory
+  queries), on the thread the frame waits for. Released on a reaper thread now (`host::reap`), and the
+  look runs on `victory-sweep-aside`; both have switches (`VICTORY_SWEEP_REAPER`, `VICTORY_SWEEP_ASIDE`).
 
 ## 2026-12-06, local time
 

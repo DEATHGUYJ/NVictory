@@ -312,7 +312,7 @@ pub(crate) fn sweep_read_backs() {
         trim_read_backs();
     } else {
         let freed = READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner()).trim_window();
-        drop(freed);
+        crate::host::reap(freed);
     }
 }
 

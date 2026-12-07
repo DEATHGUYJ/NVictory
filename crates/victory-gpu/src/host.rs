@@ -969,7 +969,7 @@ fn sweep() {
     crate::texture::let_go_idle();
     timed(10);
     if !reclaimed_request {
-        crate::resource::let_go_idle();
+        let_go_idle_textures();
     }
     timed(11);
     SWEEP_PARTS[15].fetch_add(1, Ordering::Relaxed);
@@ -984,6 +984,44 @@ fn sweep() {
             .map(|(i, n)| format!("{n} {:.1}/{:.1}", SWEEP_PARTS[i].swap(0, Ordering::Relaxed) as f64 / 10_000.0, SWEEP_PARTS[16 + i].swap(0, Ordering::Relaxed) as f64 / 1000.0))
             .collect();
         tracing::info!("the once-a-second sweep on the submitting thread, last 10, ms mean/longest: {}", parts.join(", "));
+    }
+}
+
+/// The sweep's look for host copies of textures nothing names ([`crate::resource::let_go_idle`]),
+/// on a thread of its own (`VICTORY_SWEEP_ASIDE=0`: on the submitting thread, as before); one look
+/// at a time, a sweep that finds the last one still going skips it. On the submitting thread it
+/// took 6-12 ms of every second under memory pressure (downtown, RTX 3080, 2026-12-07): walking
+/// the table and asking the system what of each texture's memory is mapped. What it lets go is
+/// what nothing holds and nothing asked for in its idle time, as for the list translators, which
+/// ask for host copies while it runs today.
+fn let_go_idle_textures() {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP_ASIDE").is_none_or(|v| v != "0")) {
+        crate::resource::let_go_idle();
+        return;
+    }
+    static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static ASIDE: OnceLock<Option<Mutex<std::sync::mpsc::Sender<()>>>> = OnceLock::new();
+    if BUSY.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let aside = ASIDE.get_or_init(|| {
+        let (send, asked) = std::sync::mpsc::channel::<()>();
+        std::thread::Builder::new()
+            .name("victory-sweep-aside".into())
+            .spawn(move || {
+                for () in asked {
+                    crate::resource::let_go_idle();
+                    BUSY.store(false, Ordering::Release);
+                }
+            })
+            .ok()
+            .map(|_| Mutex::new(send))
+    });
+    let sent = aside.as_ref().is_some_and(|send| send.lock().unwrap_or_else(|e| e.into_inner()).send(()).is_ok());
+    if !sent {
+        crate::resource::let_go_idle();
+        BUSY.store(false, Ordering::Release);
     }
 }
 
@@ -3957,7 +3995,7 @@ fn trim_spare_uploads() {
             let mut spare = spare.lock().unwrap_or_else(|e| e.into_inner());
             if most != 0 && trim_idle_only() { spare.trim_idle_to(most) } else { spare.trim_to(most) }
         };
-        drop(freed); // Release D3D12 objects outside the lock.
+        reap(freed); // Released outside the lock, and off this thread.
     }
 }
 
@@ -3966,6 +4004,43 @@ fn trim_spare_uploads() {
 /// down to the floor every time, as before), and leave the spare card
 /// buffers ([`uav_pool`]), which are the card's memory and not the PC's, to
 /// the card's own pressure. When commit is critical everything goes, as before.
+/// What a trim of the once-a-second sweep let go (spares and idle lists no submission uses), on
+/// its way to [`reap`]'s thread.
+struct Reaped(#[allow(dead_code)] Box<dyn std::any::Any>);
+// SAFETY: D3D12 objects are free-threaded, and what is sent here is let go: nothing else holds it
+// or reads through it any more; it is only released.
+unsafe impl Send for Reaped {}
+
+/// Releases `what` on a thread of its own (`VICTORY_SWEEP_REAPER=0`: here, as before). The
+/// sweep runs on the submitting thread, where the frame waits, and under memory pressure its
+/// trims spent 17-18 ms a second there destroying allocations and freeing their card addresses
+/// (`DestroyAllocation2`, `FreeGpuVirtualAddress`; downtown, RTX 3080, 2026-12-07), as the
+/// submission send spares did before they got a thread (`send::let_go`).
+pub(crate) fn reap<T: 'static>(what: T) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP_REAPER").is_none_or(|v| v != "0")) {
+        drop(what);
+        return;
+    }
+    static REAPER: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Reaped>>>> = OnceLock::new();
+    let reaper = REAPER.get_or_init(|| {
+        let (send, gone) = std::sync::mpsc::channel::<Reaped>();
+        std::thread::Builder::new()
+            .name("victory-reaper".into())
+            .spawn(move || gone.into_iter().for_each(drop))
+            .ok()
+            .map(|_| Mutex::new(send))
+    });
+    match reaper {
+        Some(send) => {
+            if let Err(e) = send.lock().unwrap_or_else(|e| e.into_inner()).send(Reaped(Box::new(what))) {
+                drop(e.0);
+            }
+        }
+        None => drop(what),
+    }
+}
+
 pub(crate) fn trim_idle_only() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_TRIM_IDLE_ONLY").is_none_or(|v| v != "0"))
@@ -4052,7 +4127,7 @@ fn trim_spare_chunks_with(hard: bool) -> u64 {
     ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
     ALIVE[3].fetch_sub(count, Ordering::Relaxed);
     ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
-    drop(freed);
+    reap(freed);
     bytes
 }
 
