@@ -19,6 +19,8 @@ mod translate;
 #[cfg(windows)]
 mod warm;
 #[cfg(windows)]
+mod nvprofile;
+#[cfg(windows)]
 mod wc_heap;
 
 use std::num::NonZeroUsize;
@@ -485,6 +487,22 @@ enum Command {
     /// (about 70 MB) to where `play` looks for them.
     #[cfg(windows)]
     GetDlss,
+    /// Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) for
+    /// `victory.exe`, in a driver profile of its own ("NVictory"): 1024 or 2048
+    /// MiB against `0x887A0005` device losses. Setting needs an administrator
+    /// prompt; with no option it only says what is set.
+    #[cfg(windows)]
+    NvProfile {
+        /// Set the shader heap to 1024 or 2048 MiB (administrator).
+        #[arg(long, value_name = "MB")]
+        mb: Option<u32>,
+        /// Remove the "NVictory" profile (administrator).
+        #[arg(long)]
+        remove: bool,
+        /// More program names to put in the profile beside `victory.exe`.
+        #[arg(long = "exe", value_name = "EXE")]
+        exes: Vec<String>,
+    },
     /// Fetch AMD's FSR 3 frame generation files from AMD's GitHub (about
     /// 30 MB) to where `play` looks for them: frame generation on cards
     /// without DLSS frame generation.
@@ -761,6 +779,17 @@ fn main() -> Result<()> {
         Command::Play(_) => unreachable!("handled above"),
         #[cfg(windows)]
         Command::GetDlss => play::get_dlss(),
+        #[cfg(windows)]
+        Command::NvProfile { mb, remove, exes } => {
+            let names = nvprofile::exe_names(None, &exes);
+            if remove {
+                nvprofile::remove()
+            } else if let Some(mb) = mb {
+                nvprofile::install(mb, &names)
+            } else {
+                nvprofile::status(&names)
+            }
+        }
         #[cfg(windows)]
         Command::GetFsr => play::get_fsr(),
         #[cfg(windows)]

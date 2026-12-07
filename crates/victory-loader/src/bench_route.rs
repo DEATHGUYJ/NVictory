@@ -132,6 +132,8 @@ const GROUND_WAIT: Duration = Duration::from_secs(180);
 /// How long downtown waits for the ground at its corner before it starts
 /// from its standard height.
 const FLY_GROUND_WAIT: Duration = Duration::from_secs(45);
+/// The least downtown holds at its corner before it starts on ground found.
+const FLY_MIN_HOLD: Duration = Duration::from_secs(15);
 
 /// Whether a drive leg has run past its limit without reaching its goal.
 fn leg_stalled(taken: Duration, dist: f32) -> bool {
@@ -430,6 +432,24 @@ fn ground_z(x: f32, y: f32) -> Step<Option<f32>> {
         ],
     )?;
     Ok((r[0] & 0xff != 0).then_some(z))
+}
+
+/// Whether the player is held over `(x, y)` and has been for `least`: if not
+/// there (a teleport the game did not take), put there again, frozen, at the
+/// hold's height, said once.
+fn held_at(x: f32, y: f32, since: Instant, least: Duration) -> Step<bool> {
+    let me = player()?;
+    let (px, py, _) = coords(me)?;
+    if (px - x).abs() > 300.0 || (py - y).abs() > 300.0 {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!("bench route: the player is at ({px:.0}, {py:.0}), not at the start ({x:.0}, {y:.0}): put there again");
+        }
+        freeze(me, true)?;
+        teleport(me, x, y, DRIVE_HOLD_Z)?;
+        return Ok(false);
+    }
+    Ok(since.elapsed() >= least)
 }
 
 fn set_invincible(e: Entity) -> Step<()> {
@@ -906,6 +926,11 @@ impl Driver {
                 let v = vector(x, y, bench::DOWNTOWN_GROUND);
                 call(REQUEST_COLLISION_AT_COORD, &[v[0], v[1]])?;
                 match ground_z(x, y)? {
+                    // Ground found while the player is not at the corner (the setup's
+                    // teleport did not take, as it did not where the ground came in within
+                    // seconds: the route then flew with the player left in the house), or
+                    // too soon: held there, and put there again.
+                    Some(_) if since.elapsed() <= FLY_GROUND_WAIT && !held_at(x, y, since, FLY_MIN_HOLD)? => Phase::FlyGround(since),
                     Some(z) => {
                         // The player beside the corner, the car on it.
                         let me = player()?;
@@ -981,6 +1006,7 @@ impl Driver {
                 let v = vector(x, y, DRIVE_HOLD_Z);
                 call(REQUEST_COLLISION_AT_COORD, &[v[0], v[1]])?;
                 match ground_z(x, y)? {
+                    Some(_) if since.elapsed() <= GROUND_WAIT && !held_at(x, y, since, Duration::ZERO)? => Phase::DriveGround(since),
                     Some(z) => {
                         // The player beside the start, the car on it.
                         let me = player()?;
@@ -996,7 +1022,11 @@ impl Driver {
                             GROUND_WAIT.as_secs()
                         )));
                     }
-                    None => Phase::DriveGround(since),
+                    None => {
+                        // (Not there: put there again, so its ground can load at all.)
+                        held_at(x, y, since, Duration::ZERO)?;
+                        Phase::DriveGround(since)
+                    }
                 }
             }
             Phase::DriveSpawn(mut spawning, ground) => match spawning.poll()? {

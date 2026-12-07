@@ -63,6 +63,44 @@ pub(crate) fn compile_compute_by(
 /// them (the ambient light's stand-in, the card compare, the depth planes'
 /// passes, the scatter, the upload check, keeping the card awake).
 pub(crate) fn compile_for(name: &str, source: &str, entry: &str, target: &str) -> windows::core::Result<Vec<u8>> {
+    // Kept on disk by what is compiled (`OURS`): a run found them there instead of
+    // compiling the same helpers again, each where a frame first wanted it.
+    let kept = OURS.get().map(|dir| {
+        let mut h = blake3::Hasher::new();
+        for part in [source, entry, target, "our helper shaders v1"] {
+            h.update(part.as_bytes());
+            h.update(&[0]);
+        }
+        dir.join(format!("{}.bin", &h.finalize().to_hex()[..32]))
+    });
+    if let Some(path) = &kept
+        && let Ok(bytes) = std::fs::read(path)
+        && !bytes.is_empty()
+    {
+        return Ok(bytes);
+    }
+    let began = std::time::Instant::now();
+    let made = compile_uncached(name, source, entry, target);
+    tracing::info!(name, entry, ms = began.elapsed().as_millis() as u64, kept = kept.is_some(), "a shader of ours compiled");
+    if let (Some(path), Ok(code)) = (&kept, &made) {
+        let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+        let written = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&tmp, code));
+        if written.and_then(|()| std::fs::rename(&tmp, path)).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+    made
+}
+
+/// Where [`compile_for`] keeps what it compiled (beside the shader cache).
+static OURS: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Keeps compiled helper shaders in `dir` from now on.
+pub(crate) fn use_folder(dir: std::path::PathBuf) {
+    let _ = OURS.set(dir);
+}
+
+fn compile_uncached(name: &str, source: &str, entry: &str, target: &str) -> windows::core::Result<Vec<u8>> {
     match system_compile_for(name, source, entry, target) {
         Ok(code) => Ok(code),
         Err((e, messages)) => {

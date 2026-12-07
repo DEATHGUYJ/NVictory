@@ -1031,8 +1031,19 @@ pub(crate) fn pipeline(
         let _call = call("make", name);
         create()?
     };
-    MADE.fetch_add(1, Ordering::Relaxed);
+    let made = MADE.fetch_add(1, Ordering::Relaxed) + 1;
     MAKE_US.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    // The first ones by name: what the warm and the early list did not make
+    // ahead (after a full warm, a handful a run).
+    if made <= 64 {
+        let label = LABEL.with(|l| l.borrow().clone());
+        tracing::info!(
+            n = made,
+            ms = began.elapsed().as_millis() as u64,
+            shaders = %label,
+            "pipeline library: made, not loaded (not built ahead)"
+        );
+    }
     crate::host::trail(|| {
         let label = LABEL.with(|l| l.borrow().clone());
         format!(
