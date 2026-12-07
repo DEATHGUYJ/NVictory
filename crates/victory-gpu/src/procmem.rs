@@ -482,8 +482,8 @@ fn log() {
     let kinds = {
         let k = crate::shadow::live_kinds();
         format!(
-            "windows {}, placed {}, mapped {}, on the card never written {} / written {} (pulled {}), no card side {}",
-            mb(k[0]), mb(k[1]), mb(k[2]), mb(k[3]), mb(k[4]), mb(k[5]), mb(k[6])
+            "windows {} (in card memory the CPU maps {}, on the card with a CPU's side {}, the CPU's side alone {}), placed {}, mapped {}, on the card never written {} / written {} (pulled {}), no card side {}",
+            mb(k[0]), mb(k[7]), mb(k[8]), mb(k[9]), mb(k[1]), mb(k[2]), mb(k[3]), mb(k[4]), mb(k[5]), mb(k[6])
         )
     };
     tracing::info!(

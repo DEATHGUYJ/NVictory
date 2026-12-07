@@ -22,6 +22,12 @@
   `GetWriteWatch`/`VirtualQuery` on the submitting thread waited 12-75 ms behind it. Off by default now
   (`VICTORY_ZERO_RECLAIM_S=20`: as before). Series X downtown, three pairs: frames over 100 ms 10.4 % to
   2.9 %, p99 143 to 110 ms, 1 % low 7.0 to 9.2; RAM no higher.
+- **Windows on the card kept a PC copy too.** With 2 GB of windows in card memory the CPU maps
+  (the 12 GB card's allowance), later windows got a card buffer plus a CPU's side in the PC's memory
+  (`buffer_sides`), ~700 MB of them on the downtown route. `window_mapped_as_card` puts such a window
+  in card memory the CPU maps, counted against `WINDOW_CARD_BYTES` (`Shadow::mapped_as_card` frees it
+  there). Three pairs: +6 % fps, frames over 100 ms 12.2 % to 8.2 %. (A first try that only lifted
+  the 80 % card-use gate changed nothing: the windows were refused by the BAR allowance, not the gate.)
 
 - **Pipelines warmed for an old translator.** `play-nvidia.ps1` starts the game with `victory run`, which skipped
   `victory play`'s check of the cache's translator mark; after the translator changed on 2026-12-04 the

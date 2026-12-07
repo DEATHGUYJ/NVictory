@@ -133,6 +133,9 @@ pub(crate) struct Shadow {
     wc: AtomicU8,
     /// A window in card memory the CPU maps ([`window_mapped_for`]).
     mapped: bool,
+    /// Of those, one counted with the windows' card sides
+    /// ([`window_mapped_as_card`]).
+    mapped_as_card: bool,
     /// With `crate::inplace`: not a copy at all. `buffer` is placed in a
     /// heap opened on the title memory itself, so shaders read and write
     /// the title's own bytes and nothing is copied either way. The heap,
@@ -1128,6 +1131,21 @@ mod window_mapped_default_tests {
     }
 }
 
+/// Whether a window the card's own memory has room for by the windows' line
+/// ([`window_admission`]) goes into card memory the CPU maps although the card
+/// has no room for it by its own most or line, as a window with a side in the
+/// card's memory and a CPU's side beside it would have had
+/// ([`window_mapped_as_card`]; `VICTORY_BAR_FOR_CARD=0`: those, as before).
+///
+/// Why: such a window took the same card memory as one the CPU maps, and the
+/// PC's memory for its CPU's side too.
+/// Downtown on a 12 GB card (2026-12-07): 1,424 MB of windows in card memory
+/// the CPU maps, 744 MB on the card with a CPU's side, 2,960 MB with the CPU's
+/// side alone, the card at 9.0 GB of 11.3 and the PC with 1.4 GB free.
+fn bar_for_card() -> bool {
+    crate::toggled!("VICTORY_BAR_FOR_CARD")
+}
+
 /// Bytes alive of windows in card memory the CPU maps.
 static WINDOW_MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 
@@ -1155,6 +1173,28 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let made = host.mapped_card_buffer(size, true);
     if made.is_none() {
         WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
+    }
+    made
+}
+
+/// [`bar_for_card`]: a window that [`window_mapped_for`] has no room for but
+/// the card's own memory has ([`window_admission`]) in card memory the CPU
+/// maps all the same, counted with the windows' card sides
+/// (`WINDOW_CARD_BYTES`), not with [`WINDOW_MAPPED_BYTES`].
+fn window_mapped_as_card(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    if !bar_for_card() || window_mapped_most() == 0 || windows_own() || card_late() > 0 {
+        return None;
+    }
+    let host = host()?;
+    if !host.mapped_card_memory() || window_admission(size).is_err() {
+        return None;
+    }
+    if !take_under(&WINDOW_CARD_BYTES, size, window_card_most()) {
+        return None;
+    }
+    let made = host.mapped_card_buffer(size, true);
+    if made.is_none() {
+        WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
     }
     made
 }
@@ -5365,7 +5405,9 @@ impl Drop for Shadow {
             KEPT_BYTES.fetch_sub(self.len, Ordering::Relaxed);
         }
         let window = self.window;
-        if self.mapped && window {
+        if self.mapped && window && self.mapped_as_card {
+            WINDOW_CARD_BYTES.fetch_sub(self.len, Ordering::Relaxed);
+        } else if self.mapped && window {
             WINDOW_MAPPED_BYTES.fetch_sub(self.len, Ordering::Relaxed);
         } else if self.mapped {
             // A write-combined buffer's (`wc_bar`), counted with card sides.
@@ -5869,12 +5911,16 @@ pub(crate) fn host_sides_in(at: usize, len: usize) -> (u64, u64) {
     (n, bytes)
 }
 
-pub(crate) fn live_kinds() -> [u64; 7] {
-    let mut kinds = [0u64; 7];
+pub(crate) fn live_kinds() -> [u64; 10] {
+    let mut kinds = [0u64; 10];
     let mut seen = std::collections::HashSet::new();
     let mut add = |s: &Arc<Shadow>| {
         if !seen.insert(Arc::as_ptr(s) as usize) {
             return;
+        }
+        // Of the windows: in card memory the CPU maps, on the card with a CPU's side, the CPU's alone.
+        if s.window {
+            kinds[if s.mapped { 7 } else if s.card.is_some() { 8 } else { 9 }] += s.len;
         }
         let k = if s.window {
             0
@@ -6321,6 +6367,7 @@ impl Shadow {
             changes_only: Default::default(),
             wc: AtomicU8::new(0),
             mapped: false,
+            mapped_as_card: false,
             place: None,
             place_keep: None,
             fallback: (0, crate::residency::Fallback::ViewCopy),
@@ -10364,13 +10411,15 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
         return Some(shadow);
     }
     // One buffer in the card's memory, filled by the CPU through the bus.
-    if let Some((buffer, data)) = window_mapped_for(len) {
+    let mapped = window_mapped_for(len).map(|m| (m, false)).or_else(|| window_mapped_as_card(len).map(|m| (m, true)));
+    if let Some(((buffer, data), as_card)) = mapped {
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} mapped on the card"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let mut shadow = Shadow::new(buffer, data, gpu, start, len);
         shadow.window = true;
         shadow.mapped = true;
+        shadow.mapped_as_card = as_card;
         return Some(Arc::new(shadow));
     }
     // With room for windows on the card (`window_card_most`): shaders get a
